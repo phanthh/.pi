@@ -18,7 +18,7 @@ Live pi config for this machine, tracked as a dotfiles repo. Edits take effect i
     └── settings.json, om.json, web-search.json
 ```
 
-Everything else under `agent/` (auth, sessions, caches, logs, rooms, `complains.md`) is machine-local
+Everything else under `agent/` (auth, sessions, caches, logs, rooms, `complains.jsonl`, archived `complains.md`) is machine-local
 state: never commit, never print secrets from `*auth*.json`.
 
 ## Rules

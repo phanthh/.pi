@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# complain: append-only JSONL issue log for agent tooling problems.
+# Records: one JSON object per line. Every line has ts, id, kind (new|fact|status).
+set -euo pipefail
+
+FILE="${COMPLAIN_FILE:-$HOME/.pi/agent/complains.jsonl}"
+KINDS='tool|skill|agent|prompt|cli|mcp|env|repo'
+
+die() { echo "complain: $*" >&2; exit 1; }
+command -v jq >/dev/null || die "jq not found"
+command -v flock >/dev/null || die "flock not found"
+touch "$FILE"
+
+usage() {
+  cat <<EOF
+usage:
+  complain search [REGEX] [--all] [--json]   open issues matching REGEX (case-insensitive, any field)
+  complain show ID                            all records of one issue
+  complain new -c KIND:NAME -t TITLE -a ACTUAL [--tried CMD] [--expected X]
+               [--workaround W] [--fix F] [-s blocker|costly|minor]
+  complain fact ID TEXT                       add a new fact to an existing issue
+  complain status ID open|fixed|wontfix|dup [--note N]
+  complain check                              report malformed lines
+KIND: ${KINDS//|/, }    file: $FILE
+EOF
+  exit "${1:-0}"
+}
+
+by_json() {
+  jq -nc --arg agent "${PI_SUBAGENT_AGENT:-main}" --arg name "${PI_SUBAGENT_NAME:-}" \
+    --arg session "${PI_SESSION_ID:-}" --arg model "${PI_MODEL:-}" \
+    '{agent:$agent, name:$name, session:$session, model:$model} | with_entries(select(.value != ""))'
+}
+
+# append: lock the data file itself, write one compact line.
+append() {
+  local line="$1"
+  [[ "$line" == *$'\n'* ]] && die "internal: record spans lines"
+  { flock -w 10 9 || die "lock timeout on $FILE"; printf '%s\n' "$line" >&9; } 9>>"$FILE"
+}
+
+records() { jq -cR 'fromjson? // empty' "$FILE"; }
+
+require_id() {
+  [[ -n "$(records | jq -r --arg id "$1" 'select(.kind=="new" and .id==$id) | .id')" ]] \
+    || die "unknown id: $1 (run: complain search --all)"
+}
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+cmd_new() {
+  local c="" t="" a="" tried="" expected="" workaround="" fix="" sev="minor"
+  while (($#)); do
+    case "$1" in
+      -c|--component) c="$2"; shift 2 ;;
+      -t|--title) t="$2"; shift 2 ;;
+      -a|--actual) a="$2"; shift 2 ;;
+      --tried) tried="$2"; shift 2 ;;
+      --expected) expected="$2"; shift 2 ;;
+      --workaround) workaround="$2"; shift 2 ;;
+      --fix) fix="$2"; shift 2 ;;
+      -s|--severity) sev="$2"; shift 2 ;;
+      *) die "new: unknown arg $1" ;;
+    esac
+  done
+  [[ "$c" =~ ^($KINDS):[a-z0-9][a-z0-9._/@-]*$ ]] || die "invalid component '$c' (want KIND:name, KIND in ${KINDS//|/, }; lowercase)"
+  [[ -n "$t" ]] || die "new: -t TITLE required"
+  ((${#t} <= 100)) || die "new: title > 100 chars"
+  [[ -n "$a" ]] || die "new: -a ACTUAL required (exact error/output)"
+  [[ "$sev" =~ ^(blocker|costly|minor)$ ]] || die "invalid severity '$sev'"
+  local id="c-$(date -u +%Y%m%d)-$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n')"
+  append "$(jq -nc --arg ts "$(now)" --arg id "$id" --arg c "$c" --arg t "$t" --arg sev "$sev" \
+    --arg tried "$tried" --arg expected "$expected" --arg a "$a" --arg w "$workaround" --arg fix "$fix" \
+    --arg cwd "$PWD" --argjson by "$(by_json)" \
+    '{ts:$ts, id:$id, kind:"new", component:$c, title:$t, severity:$sev,
+      tried:$tried, expected:$expected, actual:$a, workaround:$w, fix:$fix, by:$by, cwd:$cwd}
+     | with_entries(select(.value != ""))')"
+  echo "$id"
+}
+
+cmd_fact() {
+  (($# == 2)) || die "usage: complain fact ID TEXT"
+  require_id "$1"
+  append "$(jq -nc --arg ts "$(now)" --arg id "$1" --arg text "$2" --argjson by "$(by_json)" \
+    '{ts:$ts, id:$id, kind:"fact", text:$text, by:$by}')"
+  echo "$1 fact"
+}
+
+cmd_status() {
+  (($# >= 2)) || die "usage: complain status ID STATUS [--note N]"
+  local id="$1" st="$2" note=""; shift 2
+  [[ "$st" =~ ^(open|fixed|wontfix|dup)$ ]] || die "invalid status '$st'"
+  [[ "${1:-}" == "--note" ]] && note="${2:-}"
+  require_id "$id"
+  append "$(jq -nc --arg ts "$(now)" --arg id "$id" --arg st "$st" --arg note "$note" --argjson by "$(by_json)" \
+    '{ts:$ts, id:$id, kind:"status", status:$st, note:$note, by:$by} | with_entries(select(.value != ""))')"
+  echo "$id $st"
+}
+
+cmd_search() {
+  local re="." all=false json=false
+  while (($#)); do
+    case "$1" in
+      --all) all=true; shift ;;
+      --json) json=true; shift ;;
+      -*) die "search: unknown flag $1" ;;
+      *) re="$1"; shift ;;
+    esac
+  done
+  records | jq -rs --arg re "$re" --argjson all "$all" --argjson json "$json" '
+    group_by(.id) | map(sort_by(.ts)
+      | (map(select(.kind == "new")) | first) as $n | select($n != null)
+      | $n + {status: (map(select(.kind == "status")) | last | .status // "open"),
+              facts: [.[] | select(.kind == "fact") | .text],
+              _text: (map(tojson) | join("\n"))})
+    | map(select(($all or .status == "open") and (._text | test($re; "i"))) | del(._text))
+    | sort_by(.ts)
+    | if $json then .[] | tojson
+      elif length == 0 then "no matches"
+      else .[] | "\(.id)  [\(.status)] \(.severity)  \(.component)  \(.title)  (+\(.facts | length) facts)"
+      end'
+}
+
+cmd_show() {
+  (($# == 1)) || die "usage: complain show ID"
+  require_id "$1"
+  records | jq -c --arg id "$1" 'select(.id == $id)'
+}
+
+cmd_check() {
+  local bad
+  bad=$(jq -R -r 'input_line_number as $n
+    | if (try (fromjson | type == "object" and has("ts") and has("id") and has("kind")) catch false)
+      then empty else "bad line \($n)" end' "$FILE")
+  [[ -z "$bad" ]] && { echo "ok $(wc -l <"$FILE") lines"; return; }
+  echo "$bad"; return 1
+}
+
+(($#)) || usage 1
+sub="$1"; shift
+case "$sub" in
+  new) cmd_new "$@" ;;
+  fact) cmd_fact "$@" ;;
+  status) cmd_status "$@" ;;
+  search) cmd_search "$@" ;;
+  show) cmd_show "$@" ;;
+  check) cmd_check ;;
+  -h|--help|help) usage ;;
+  *) usage 1 ;;
+esac
