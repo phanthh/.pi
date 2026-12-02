@@ -39,8 +39,8 @@ extensions/
 | `ttsr` | stream watcher | Time-Traveling Stream Rules: aborts mid-stream on rule violation, injects rule, retries. Rules = md+frontmatter in `rules/`, shadowed by `~/.pi/agent/ttsr` then `.pi/ttsr` |
 | `up-history` | native editor Up/Down history | seeds latest 30 unique saved user prompts for current cwd; preserves custom editor, honors custom session dirs, TUI-only. No settings/commands/history files |
 | `usage` | footer status + `/usage` | Claude (main + anthropic-auth fallbacks), Codex, OpenCode Go subscription windows; polls TTL-gated via shared `~/.pi/agent/cache/usage.json`, live updates from `after_provider_response` headers + Codex `codex.rate_limits` stream events. Has `README.md` |
-| `web-fetch` | `web_fetch` tool | wreq-js TLS impersonation + defuddle extraction |
-| `web-search` | `web_search` tool | SearXNG; base URL from `~/.pi/agent/web-search.json` → `SEARXNG_URL` → localhost:8888; cross-process request spacing (`minIntervalMs`, default 1500) via `$TMPDIR/pi-web-search.next` |
+| `web-fetch` | `web_fetch` tool | wreq-js TLS impersonation + defuddle extraction; JSON sniffing requires a parseable body (TOML `[section]` stays text); 429/502/503/504 retried twice (1s, 3s) |
+| `web-search` | `web_search` tool | SearXNG; base URL from `~/.pi/agent/web-search.json` → `SEARXNG_URL` → localhost:8888; cross-process request spacing (`minIntervalMs`, default 1500) via `$TMPDIR/pi-web-search.next`; `site` param / `site:` operator → `siteEngines` (default `google cse,duckduckgo web`) + domain post-filter (x.com≡twitter.com); `engines` override |
 
 ## Conventions
 

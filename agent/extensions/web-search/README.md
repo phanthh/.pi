@@ -10,7 +10,19 @@ Base URL precedence:
 2. `SEARXNG_URL`
 3. `http://localhost:8888`
 
-Supports `max_results` (1–50), `categories`, `time_range`, and `page`. Requests time out after 15 seconds and respect cancellation.
+Supports `max_results` (1–50), `categories`, `time_range`, `page`, `site`, and `engines`.
+
+### Site-restricted search (X/Twitter, GitHub, HN, ...)
+
+`site: "x.com"` (or a `site:` operator in the query) does three things:
+
+1. Prepends `site:<domain>` to the query when only the param is given.
+2. Routes the request to engines that honor `site:` (default `google cse,duckduckgo web`; override with `siteEngines` in `~/.pi/agent/web-search.json`). Bing, the general default, ignores `site:`. Google CSE stays disabled for general queries in `~/.searxng/settings.yml` (shared quota) but SearXNG still accepts it via the `engines` request param.
+3. Drops results outside the domain. `x.com` and `twitter.com` are aliases.
+
+X/Twitter search therefore needs no API key: `web_search({ query, site: "x.com" })`, then `web_fetch` the `x.com/<user>/status/<id>` URLs. Coverage is limited to what Google has indexed (no live firehose, no full reply trees).
+
+`engines` overrides engine selection for any query (comma-separated SearXNG engine names). Requests time out after 15 seconds and respect cancellation.
 
 ### Rate limiting
 

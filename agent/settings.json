@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.6.1",
+  "lastChangelogVersion": "1.7.0",
   "theme": "tokyonight",
   "quietStartup": true,
   "enableInstallTelemetry": false,
@@ -30,7 +30,6 @@
     "skipPrompt": true
   },
   "hideThinkingBlock": false,
-  "showCacheMissNotices": true,
   "enabledModels": [
     "anthropic/claude-opus-5-5",
     "openai-codex/gpt-6.2-sol",
@@ -44,5 +43,11 @@
   ],
   "deviceId": "930ad8ff-c58d-4a02-b7e8-20127ad05db6",
   "packages": [],
-  "shellCommandPrefix": "umask 0022"
+  "shellCommandPrefix": "umask 0022",
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
+  }
 }

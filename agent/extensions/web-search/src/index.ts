@@ -19,6 +19,16 @@ const DEFAULT_MAX_RESULTS = 8;
 const MAX_RESULTS_LIMIT = 50;
 const TIMEOUT_MS = 15_000;
 const DEFAULT_MIN_INTERVAL_MS = 1_500;
+// Engines that honor the `site:` operator. Bing (our default) ignores it and
+// returns off-domain junk. Google CSE is disabled for general queries (shared
+// quota → 429 under bursts) but stays selectable per request.
+const DEFAULT_SITE_ENGINES = "google cse,duckduckgo web";
+// Domains that are aliases of each other for result filtering.
+const DOMAIN_ALIASES: Record<string, string[]> = {
+	"x.com": ["x.com", "twitter.com"],
+	"twitter.com": ["x.com", "twitter.com"],
+};
+const SITE_OPERATOR = /(?:^|\s)site:([^\s)]+)/gi;
 
 interface SearchResult {
 	title: string;
@@ -66,6 +76,41 @@ function resolveMinInterval(config: Record<string, unknown>): number {
 		: DEFAULT_MIN_INTERVAL_MS;
 }
 
+function resolveSiteEngines(config: Record<string, unknown>): string {
+	return typeof config.siteEngines === "string" && config.siteEngines
+		? config.siteEngines
+		: DEFAULT_SITE_ENGINES;
+}
+
+function normalizeDomain(value: string): string {
+	return value
+		.trim()
+		.replace(/^https?:\/\//i, "")
+		.replace(/^www\./i, "")
+		.replace(/\/.*$/, "")
+		.toLowerCase();
+}
+
+/** Domains named by `site` param + `site:` operators in the query. */
+function collectSites(query: string, site: string | undefined): string[] {
+	const domains = new Set<string>();
+	if (site) domains.add(normalizeDomain(site));
+	for (const match of query.matchAll(SITE_OPERATOR)) {
+		domains.add(normalizeDomain(match[1]));
+	}
+	domains.delete("");
+	return [...domains];
+}
+
+function matchesSites(url: string, sites: string[]): boolean {
+	const host = hostname(url).toLowerCase();
+	return sites.some((site) =>
+		(DOMAIN_ALIASES[site] ?? [site]).some(
+			(domain) => host === domain || host.endsWith(`.${domain}`),
+		),
+	);
+}
+
 function asStrings(value: unknown): string[] | undefined {
 	if (!Array.isArray(value)) return undefined;
 	const out = value.filter(
@@ -93,9 +138,11 @@ export default function (pi: ExtensionAPI) {
 		name: "web_search",
 		label: "Web Search",
 		description:
-			"Search the web using a local SearXNG instance. Returns titles, URLs, and snippets. Use web_fetch to read page contents.",
+			"Search the web using a local SearXNG instance. Returns titles, URLs, and snippets. Use web_fetch to read page contents. " +
+			"Restrict to one domain with `site` (or `site:` in query): routed to engines that honor it and results filtered to that domain. " +
+			'X/Twitter posts: site: "x.com" (matches twitter.com too); then web_fetch the x.com/<user>/status/<id> URLs to read full posts.',
 		promptSnippet:
-			"web_search(query, max_results?): search web via local SearXNG; returns compact results, use web_fetch to read pages",
+			'web_search(query, max_results?, site?): search web via local SearXNG; site: "x.com" searches X/Twitter posts; use web_fetch to read pages',
 
 		parameters: Type.Object({
 			query: Type.String({ description: "Search query" }),
@@ -121,6 +168,18 @@ export default function (pi: ExtensionAPI) {
 			page: Type.Optional(
 				Type.Number({ description: "Result page. Default: 1", minimum: 1 }),
 			),
+			site: Type.Optional(
+				Type.String({
+					description:
+						'Restrict results to a domain, e.g. "x.com" (X/Twitter posts), "github.com", "news.ycombinator.com"',
+				}),
+			),
+			engines: Type.Optional(
+				Type.String({
+					description:
+						'Advanced: comma-separated SearXNG engines override, e.g. "google cse", "duckduckgo web"',
+				}),
+			),
 		}),
 
 		async execute(_toolCallId, params, signal) {
@@ -131,8 +190,21 @@ export default function (pi: ExtensionAPI) {
 				Math.max(1, Math.floor(params.max_results ?? DEFAULT_MAX_RESULTS)),
 			);
 
+			const sites = collectSites(params.query, params.site);
+			const query =
+				params.site &&
+				!new RegExp(`site:${normalizeDomain(params.site)}`, "i").test(
+					params.query,
+				)
+					? `site:${normalizeDomain(params.site)} ${params.query}`
+					: params.query;
+			const engines =
+				params.engines ||
+				(sites.length > 0 ? resolveSiteEngines(config) : undefined);
+
 			const url = new URL("search", `${baseUrl}/`);
-			url.searchParams.set("q", params.query);
+			url.searchParams.set("q", query);
+			if (engines) url.searchParams.set("engines", engines);
 			url.searchParams.set("format", "json");
 			url.searchParams.set(
 				"pageno",
@@ -195,6 +267,7 @@ export default function (pi: ExtensionAPI) {
 				if (!item || typeof item !== "object") continue;
 				const r = item as Record<string, unknown>;
 				if (typeof r.url !== "string" || seen.has(r.url)) continue;
+				if (sites.length > 0 && !matchesSites(r.url, sites)) continue;
 				seen.add(r.url);
 				results.push({
 					title: typeof r.title === "string" && r.title ? r.title : r.url,
@@ -208,7 +281,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const details: SearchDetails = {
-				query: params.query,
+				query,
 				count: results.length,
 				results,
 				answers: asStrings(data.answers),
@@ -223,14 +296,14 @@ export default function (pi: ExtensionAPI) {
 			if (results.length === 0) {
 				lines.push(
 					engineFailures.length
-						? `SearXNG returned no results; upstream engines failed for: ${params.query}`
-						: `No results for: ${params.query}`,
+						? `SearXNG returned no results; upstream engines failed for: ${query}`
+						: `No results for: ${query}`,
 				);
 				if (details.suggestions?.length) {
 					lines.push(`Suggestions: ${details.suggestions.join(", ")}`);
 				}
 			} else {
-				lines.push(`Search results for: ${params.query}`, "");
+				lines.push(`Search results for: ${query}`, "");
 				results.forEach((r, i) => {
 					lines.push(`${i + 1}. ${r.title}`);
 					lines.push(`   URL: ${r.url}`);

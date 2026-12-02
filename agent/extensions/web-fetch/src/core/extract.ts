@@ -910,9 +910,17 @@ function isJsonContentType(contentType: string): boolean {
   );
 }
 
+// A leading `{`/`[` alone is not enough: TOML (`[package]`), INI and similar
+// plain-text formats also start with `[`. Require the body to actually parse.
 function isLikelyJsonBody(body: string): boolean {
   const trimmed = body.trim();
-  return trimmed.startsWith("{") || trimmed.startsWith("[");
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isJsonResponse(contentType: string, body: string): boolean {
@@ -1701,12 +1709,31 @@ export function createDefuddleFetch(
     }
   }
 
-  return function defuddleFetch(
+  // Transient upstream failures (GitHub blob pages often 502/503 under load):
+  // retry the whole fetch a bounded number of times with short backoff.
+  return async function defuddleFetch(
     opts: FetchOptions,
     hooks: FetchExecutionHooks = {},
   ): Promise<FetchResult | FetchError> {
-    return fetchWithClientRedirects(opts, hooks, 0, 0);
+    let result = await fetchWithClientRedirects(opts, hooks, 0, 0);
+    for (const delayMs of TRANSIENT_RETRY_DELAYS_MS) {
+      if (!isTransientHttpError(result)) break;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      result = await fetchWithClientRedirects(opts, hooks, 0, 0);
+    }
+    return result;
   };
+}
+
+const TRANSIENT_RETRY_DELAYS_MS = [1_000, 3_000];
+const TRANSIENT_STATUS_CODES = new Set([429, 502, 503, 504]);
+
+function isTransientHttpError(result: FetchResult | FetchError): boolean {
+  return (
+    "error" in result &&
+    result.statusCode !== undefined &&
+    TRANSIENT_STATUS_CODES.has(result.statusCode)
+  );
 }
 
 export const defuddleFetch = createDefuddleFetch();
