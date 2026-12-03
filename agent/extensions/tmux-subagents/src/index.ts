@@ -48,6 +48,7 @@ import {
 import { findLastAssistantMessage, getNewEntries } from "./session.ts";
 import { preflightAuth } from "./auth.ts";
 import { isProviderRefusal } from "./refusal.ts";
+import { recordRunUsage } from "./usage.ts";
 import {
   acknowledgePersistedInbox,
   drainInbox,
@@ -853,6 +854,8 @@ function trackSubagent(pi: ExtensionAPI, running: RunningSubagent) {
     .then(async (result) => {
       if (signal.aborted || running.stopRequested) return;
       closeChild(running);
+      // Per run (fallback resume = new run): this leg's cost lands even if the next leg fails.
+      try { recordRunUsage(pi, running, latestCtx); } catch {}
       const saved = readLaunchSpec(running.sessionFile);
       if (result.errorMessage && isProviderRefusal(result.errorMessage) && saved?.fallbackModel && !saved.fallbackUsed && latestCtx) {
         // Consume budget durably before any await: restart/reload cannot switch twice.
@@ -1331,6 +1334,7 @@ export default function tmuxSubagentsExtension(pi: ExtensionAPI) {
             summary = findLastAssistantMessage(getNewEntries(child.sessionFile, 0)) ?? summary;
           }
         } catch {}
+        try { recordRunUsage(pi, child, ctx); } catch {}
         endMember(child, "stopped", summary);
         return reply(`Stopped "${child.name}". Last output:\n\n${summary}`, {
           id: child.id,

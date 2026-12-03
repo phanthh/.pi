@@ -37,6 +37,7 @@ tmux server
 tmux_subagent({ name, task, agent })  → credential preflight, then returns "started"
 launch script runs pi in the window   → widget above the editor shows live state
 child finishes                        → result is steered back, triggering a turn
+                                        + run usage → parent `pi.appendUsage` (usage.ts)
 script: pi … 2> bounded stderr writer; echo $? > <session>.status
         [; tmux kill-session (lead)]
 watcher (1s): .exit → done/error (provider refusal may resume once on fallback);
@@ -85,6 +86,14 @@ orphaned by an earlier `/reload` are included):
 | quit (incl. SIGHUP from a killed lead session) | kill | kill |
 | new / resume / fork | kill | kill |
 | reload | keep | keep |
+
+Cost: when a run ends (done, error, fallback leg, `stop`), `usage.ts` sums the
+child session's usage written since the run started (assistant messages, its
+own usage entries = grandchildren, compaction/summary usage) per provider/model
+and records it in the parent with `pi.appendUsage({ kind: "subagent" })`. The
+parent footer cost and `/session` breakdown then include subagents, recursively.
+`note` keys the run, so a re-delivery after a parent crash does not count twice.
+Children killed by the parent's quit/new/resume are not counted.
 
 Killing a lead session SIGHUPs its pi → graceful quit → it cascades its own
 children. `/reload` hands live children to the new module (globalThis), which
@@ -199,8 +208,8 @@ Bundled behavior that results:
 
 | Agent | Model | lead / interactive | May launch |
 | --- | --- | --- | --- |
-| `delegate` | `gpt-6.2-sol:high` | yes / yes | anything (`ask`, `goal` denied, inherited) |
-| `reviewer` | `gpt-6.2-sol:high` | no / no | `scout`, `researcher` |
+| `delegate` | `gpt-6.1-sol:high` | yes / yes | anything (`ask`, `goal` denied, inherited) |
+| `reviewer` | `gpt-6.1-sol:high` | no / no | `scout`, `researcher` |
 | `researcher` | `gpt-6.1-terra:high` | no / no | nothing |
 | `scout` | `gpt-6-luna:high` | no / no | nothing |
 
