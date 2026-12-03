@@ -94,7 +94,7 @@
 - Split work into digestible, lazer-focused scope. Small + iterative > big-bang.
     - Each PR: one concern, easy to review, independently mergeable.
     - Gate each PR properly (feature flags, guards, backward-compatible steps) so merging alone never breaks anything.
-    - Target ~500-1000 changed lines per PR. Never more. Bigger → split and stack via `gh-stack`.
+    - Target ~500-1000 changed lines per PR, but can be larger if the PR needs to be review findings-free. Bigger → split and stack via `gh-stack`.
     - No drastic, sweeping changes in one PR.
 - Busy merge queue → merge stacks as a batch train: 2–3 PRs per batch, `gh stack merge <batch-top>`. One failing PR then ejects only its small batch, not the whole stack.
     - Stacked entries above the bottom PR may show `UNMERGEABLE` while queued; that is transient, not a conflict.
