@@ -1,7 +1,7 @@
 /**
  * One LSP client per (server, root). JSON-RPC over stdio.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, type FSWatcher, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { dirname, extname, isAbsolute, matchesGlob, relative, resolve, sep } from "node:path";
@@ -35,11 +35,13 @@ function within(root: string, file: string) {
 export interface Client {
 	id: string;
 	root: string;
+	/** Selected Python interpreter, including borrowed or configured environments. */
+	pythonPath?: string;
 	/** Persistent server caveats plus one-time filesystem watcher warning. */
 	warnings(): string[];
 	/** Root membership or an explicitly opened outside-root document. */
 	tracks(file: string): boolean;
-	/** Preserve explicitly opened documents across interpreter restarts. */
+	/** Preserve explicitly opened documents across server restarts. */
 	openFiles(): string[];
 	/** Sync file content from disk to server (didOpen / didChange). Returns true if server saw a change. */
 	open(file: string): boolean;
@@ -63,7 +65,7 @@ export function timeout<T>(p: Promise<T>, ms: number, label: string): Promise<T>
 	});
 }
 
-export async function createClient(server: ServerDef, root: string): Promise<Client> {
+export async function createClient(server: ServerDef, root: string, onHeadChange?: () => void): Promise<Client> {
 	const proc = spawn(server.command[0], server.command.slice(1), {
 		cwd: root,
 		env: { ...process.env, ...server.env },
@@ -114,6 +116,26 @@ export async function createClient(server: ServerDef, root: string): Promise<Cli
 	}
 	proc.once("exit", stopWatching);
 	conn.onClose(stopWatching);
+
+	// Watch the directory, not HEAD's inode: git replaces HEAD atomically. Worktrees have their own git dir.
+	if (onHeadChange) {
+		let gitDir: string | undefined;
+		try {
+			gitDir = execFileSync("git", ["-C", root, "rev-parse", "--path-format=absolute", "--git-dir"], {
+				encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"],
+			}).trim();
+		} catch {} // Non-git project: ordinary disk watching still applies.
+		if (gitDir) {
+			try {
+				const watcher = watch(gitDir, (_event, name) => {
+					if (!stopped && (!name || name.toString() === "HEAD")) onHeadChange();
+				});
+				watchers.set(gitDir, watcher); // Counts toward MAX_WATCHERS; reserves one before root traversal.
+				watcher.unref();
+				watcher.on("error", warnWatch);
+			} catch (err) { warnWatch(err); }
+		}
+	}
 
 	conn.onNotification("textDocument/publishDiagnostics", (params: { uri: string; version?: number; diagnostics: Diagnostic[] }) => {
 		if (!params.uri.startsWith("file://")) return;
@@ -444,6 +466,7 @@ export async function createClient(server: ServerDef, root: string): Promise<Cli
 	return {
 		id: server.id,
 		root,
+		pythonPath: (server.initialization as { python?: { pythonPath?: string } } | undefined)?.python?.pythonPath,
 		warnings: () => [...(server.warning ? [server.warning] : []), ...watchWarnings.splice(0)],
 		tracks: (file) => within(root, file) || !!files[file],
 		openFiles: () => Object.keys(files),

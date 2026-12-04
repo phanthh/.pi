@@ -7,7 +7,8 @@ Servers start on the first `lsp` call for each `(server, root)` pair.
 
 Every operation requires `root`, an absolute or cwd-relative project directory. Choose the
 directory with `pyproject.toml`, `tsconfig.json`, `go.mod`, or `Cargo.toml`. For a git worktree,
-pass that worktree's project directory. There is no automatic root detection.
+pass that worktree's project directory. There is no automatic root detection. `filePath` is required
+except for `restart`.
 
 ```json
 {
@@ -23,13 +24,31 @@ outside-root files; the client does not fabricate results. Paths in results rema
 pi's cwd, including `../` paths. `filePath` and `renameFile.newPath` are cwd-relative, not root-relative.
 Rename edits apply to all paths returned by the server, including paths outside the root.
 
+## Restart and branch changes
+
+```json
+{ "operation": "restart", "root": "/path/to/project" }
+```
+
+Restart all running servers for `root`, reopen their documents from disk, and clear failed-start
+caches. Servers not yet running still start lazily. Use this after dependency installation or when
+server state disagrees with the compiler.
+
+Each client also watches its git directory (resolved with `git rev-parse --git-dir`) for `HEAD`
+events, including atomic replacement. Linked worktrees watch their own HEAD, not the main checkout's.
+Events are batched for about 200 ms, then all running servers for that root restart and reopen their
+documents. A call during the debounce window flushes the restart first. This refreshes cached types
+from workspace packages outside the watched root after branch switches. An in-flight request may
+need retrying if git changes HEAD while it runs.
+
 ## Disk changes
 
 Each running client recursively watches its root with one `fs.watch` per directory. Asynchronous
 traversal yields every 100 entries and skips heavy trees before allocating watchers. New directories
 are attached; removed directories are detached. Symlink directories are not traversed. Each client
-is limited to 5,000 watchers. Events are batched with a bounded delay of about 200 ms, then sent as
-`workspace/didChangeWatchedFiles`. Dynamic registrations filter events by glob and event kind,
+is limited to 5,000 watchers, including its git-directory watcher. Events are batched with a bounded
+delay of about 200 ms, then sent as `workspace/didChangeWatchedFiles`. Dynamic registrations filter
+events by glob and event kind,
 including relative glob patterns. Directory and dot-path events are conservatively over-notified
 because directory changes affect descendants and Node glob matching excludes dot segments.
 Without a registration, all non-ignored events are sent.
@@ -64,7 +83,10 @@ the main checkout and says so in a note (deps may lag the worktree's lockfile).
 If a `pyrefly.toml` or `[tool.pyrefly]` exists between `root` and the git toplevel, `diagnostics`
 notes that pyright is advisory and pyrefly is authoritative.
 An explicit `initialization.python.pythonPath` takes precedence. If no environment exists,
-results include a warning. Each call re-resolves the interpreter; a changed path, such as after
+results include a warning. Diagnostics start with the selected interpreter path and root, including
+configured or borrowed environments; with no selected environment, the header says `server default`.
+Borrowing changes the interpreter only: source imports and definitions still resolve in the worktree.
+Each call re-resolves the interpreter; a changed path, such as after
 `uv sync`, clears the failed-start cache and restarts the client. Previously open documents are
 reopened. Replacing an interpreter at the same path does not trigger a restart.
 

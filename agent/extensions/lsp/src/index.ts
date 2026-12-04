@@ -26,7 +26,7 @@ import {
 	type WorkspaceEdit,
 } from "vscode-languageserver-protocol";
 import { type Client, createClient } from "./client.ts";
-import { loadServers, pyreflyConfig, resolveForRoot, which } from "./servers.ts";
+import { loadServers, pyreflyConfig, resolveForRoot, type ServerDef, which } from "./servers.ts";
 
 const OPERATIONS = [
 	"goToDefinition",
@@ -43,6 +43,7 @@ const OPERATIONS = [
 	"rename",
 	"renameFile",
 	"codeAction",
+	"restart",
 ] as const;
 
 const POSITIONAL = new Set<string>([
@@ -76,19 +77,70 @@ const DESCRIPTION = `Language Server Protocol code intelligence. Operations:
 - prepareCallHierarchy, incomingCalls, outgoingCalls: need filePath + line + character on a function/method name
 - documentSymbol: all symbols in filePath
 - workspaceSymbol: project-wide symbols matching query (filePath only selects which server; empty query = all)
-- diagnostics: current errors/warnings for filePath (call after editing to verify)
-Every operation requires root: absolute or cwd-relative project root dir containing pyproject.toml, tsconfig.json, go.mod, or Cargo.toml; for git worktrees pass the worktree's project dir. Files outside root are allowed and use that root's server/config/venv. Servers start lazily per root, watch disk changes, and restart pyright when its resolved interpreter changes. Builtin servers: typescript, pyright, gopls, rust-analyzer; extend via ~/.pi/agent/lsp.json or <root>/.pi/lsp.json. Errors if no server for the file type or binary not installed.`;
+- diagnostics: current errors/warnings for filePath (call after editing to verify); Python header shows selected interpreter
+- restart: restart running servers for root, reopen documents, clear failed starts; filePath optional
+Every operation requires root: absolute or cwd-relative project root dir containing pyproject.toml, tsconfig.json, go.mod, or Cargo.toml; for git worktrees pass the worktree's project dir. Files outside root are allowed and use that root's server/config/venv. Servers start lazily per root, watch disk changes, restart on git HEAD changes, and restart pyright when its resolved interpreter changes. Builtin servers: typescript, pyright, gopls, rust-analyzer; extend via ~/.pi/agent/lsp.json or <root>/.pi/lsp.json. Errors if no server for the file type or binary not installed.`;
 
 export default function (pi: ExtensionAPI) {
 	const clients = new Map<string, Promise<Client>>();
 	const broken = new Map<string, string>();
 	const pythonPaths = new Map<string, string | undefined>();
+	const headTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 	function shutdownAll() {
+		for (const timer of headTimers.values()) clearTimeout(timer);
+		headTimers.clear();
 		for (const c of clients.values()) c.then((client) => client.shutdown()).catch(() => {});
 		clients.clear();
 		broken.clear();
 		pythonPaths.clear();
+	}
+
+	function startClient(server: ServerDef, root: string, previous?: Promise<Client>): Promise<Client> {
+		const key = `${server.id}:${root}`;
+		broken.delete(key);
+		pythonPaths.set(key, (server.initialization as { python?: { pythonPath?: string } } | undefined)?.python?.pythonPath);
+		const retiring = previous?.catch(() => undefined) ?? Promise.resolve(undefined);
+		const pending = retiring.then(async (old) => {
+			try {
+				if (!which(server.command[0])) throw new Error(`binary "${server.command[0]}" not in PATH.${server.hint ? ` Install: ${server.hint}` : ""}`);
+				const client = await createClient(server, root, () => {
+					if (headTimers.has(root)) return;
+					headTimers.set(root, setTimeout(() => {
+						headTimers.delete(root);
+						void restartRoot(root).catch(() => {}); // Start errors are cached and reported by the next call.
+					}, 200));
+				});
+				for (const file of old?.openFiles() ?? []) {
+					try { client.open(file); } catch {} // Deleted during restart.
+				}
+				return client;
+			} finally {
+				old?.shutdown(); // Keep HEAD observation alive until replacement has installed its watcher.
+			}
+		}).catch((err) => {
+			const msg = `LSP server "${server.id}" failed to start: ${err instanceof Error ? err.message : String(err)}`;
+			if (clients.get(key) === pending) {
+				clients.delete(key);
+				broken.set(key, msg);
+			}
+			throw new Error(msg);
+		});
+		clients.set(key, pending);
+		return pending;
+	}
+
+	async function restartRoot(root: string): Promise<Client[]> {
+		clearTimeout(headTimers.get(root));
+		headTimers.delete(root);
+		const restarting: Promise<Client>[] = [];
+		for (const base of loadServers(root)) {
+			const key = `${base.id}:${root}`;
+			broken.delete(key);
+			const previous = clients.get(key);
+			if (previous) restarting.push(startClient(resolveForRoot(base, root), root, previous));
+		}
+		return Promise.all(restarting);
 	}
 
 	/** Files may be outside root: interpreter/config always come from the explicit root. */
@@ -101,41 +153,11 @@ export default function (pi: ExtensionAPI) {
 				const server = resolveForRoot(base, root);
 				const key = `${server.id}:${root}`;
 				const pythonPath = (server.initialization as { python?: { pythonPath?: string } } | undefined)?.python?.pythonPath;
-				let retiring: Promise<string[]> = Promise.resolve([]);
 				if (server.id === "pyright" && pythonPaths.has(key) && pythonPaths.get(key) !== pythonPath) {
-					retiring = clients.get(key)?.then((c) => {
-						const files = c.openFiles();
-						c.shutdown();
-						return files;
-					}).catch(() => []) ?? retiring;
-					clients.delete(key);
-					broken.delete(key);
+					return startClient(server, root, clients.get(key));
 				}
-				pythonPaths.set(key, pythonPath);
 				if (broken.has(key)) throw new Error(broken.get(key));
-				const existing = clients.get(key);
-				if (existing) return existing;
-				if (!which(server.command[0])) {
-					const msg = `LSP server "${server.id}" binary "${server.command[0]}" not in PATH.${server.hint ? ` Install: ${server.hint}` : ""}`;
-					broken.set(key, msg);
-					throw new Error(msg);
-				}
-				const pending = retiring.then(async (files) => {
-					const client = await createClient(server, root);
-					for (const file of files) {
-						try { client.open(file); } catch {} // A document may have been deleted during restart.
-					}
-					return client;
-				}).catch((err) => {
-					const msg = `LSP server "${server.id}" failed to start: ${err instanceof Error ? err.message : String(err)}`;
-					if (clients.get(key) === pending) {
-						clients.delete(key);
-						broken.set(key, msg);
-					}
-					throw new Error(msg);
-				});
-				clients.set(key, pending);
-				return pending;
+				return clients.get(key) ?? startClient(server, root);
 			}),
 		);
 		return result;
@@ -175,7 +197,7 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: Type.Object({
 			operation: Type.Unsafe<(typeof OPERATIONS)[number]>({ type: "string", enum: [...OPERATIONS] }),
-			filePath: Type.String({ description: "Absolute or cwd-relative file path" }),
+			filePath: Type.Optional(Type.String({ description: "Absolute or cwd-relative file path; required except for restart" })),
 			root: Type.String({ minLength: 1, description: "Required project root (absolute or cwd-relative): dir with pyproject.toml/tsconfig.json/go.mod/Cargo.toml. For git worktrees pass the worktree's project dir. Files outside root use its server/venv." }),
 			line: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line (positional ops)" })),
 			character: Type.Optional(Type.Integer({ minimum: 1, description: "1-based column (positional ops)" })),
@@ -187,8 +209,6 @@ export default function (pi: ExtensionAPI) {
 		}),
 
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const file = isAbsolute(params.filePath) ? params.filePath : resolve(ctx.cwd, params.filePath);
-			if (!existsSync(file)) throw new Error(`File not found: ${file}`);
 			if (POSITIONAL.has(params.operation) && (!params.line || !params.character)) throw new Error(`${params.operation} requires line and character`);
 			if (params.operation === "rename" && !params.newName) throw new Error("rename requires newName");
 			if (params.operation === "renameFile" && !params.newPath) throw new Error("renameFile requires newPath");
@@ -196,6 +216,15 @@ export default function (pi: ExtensionAPI) {
 			if (!params.root?.trim()) throw new Error("root is required: pass the project directory explicitly");
 			const root = resolve(ctx.cwd, params.root);
 			if (!existsSync(root) || !statSync(root).isDirectory()) throw new Error(`Root is not a directory: ${root}`);
+			if (params.operation === "restart") {
+				const restarted = await restartRoot(root);
+				return { content: [{ type: "text", text: `Restarted ${restarted.length} LSP server(s) for ${root}${restarted.length ? `: ${restarted.map((c) => c.id).join(", ")}` : "; cleared failed starts (servers start lazily)."}` }], details: {} };
+			}
+			if (!params.filePath) throw new Error(`${params.operation} requires filePath`);
+			const file = resolve(ctx.cwd, params.filePath);
+			if (!existsSync(file)) throw new Error(`File not found: ${file}`);
+			// Flush queued HEAD invalidation before serving another request, even within the debounce window.
+			if (headTimers.has(root)) await restartRoot(root);
 			const clients = await clientsFor(file, root);
 			await Promise.all(clients.map((c) => c.idle()));
 			const uri = pathToFileURL(file).href;
@@ -213,7 +242,8 @@ export default function (pi: ExtensionAPI) {
 				]);
 				const pyrefly = clients.some((c) => c.id === "pyright") ? pyreflyConfig(root) : undefined;
 				if (pyrefly) notes.push(`repo gates on pyrefly (${rel(pyrefly)}); pyright diagnostics are advisory and may differ. Run pyrefly for the authoritative result.`);
-				const text = [formatDiagnostics(items, rel(file)), ...notes.map((n) => `Note: ${n}`)].join("\n");
+				const headers = clients.filter((c) => c.id === "pyright").map((c) => `pyright interpreter: ${c.pythonPath ?? "server default (no virtualenv selected)"}; root: ${root}`);
+				const text = [...headers, formatDiagnostics(items, rel(file)), ...notes.map((n) => `Note: ${n}`)].join("\n");
 				return { content: [{ type: "text", text }], details: { count: items.length } };
 			}
 
@@ -320,7 +350,7 @@ export default function (pi: ExtensionAPI) {
 		renderCall(args, theme) {
 			const loc = args.line ? `:${args.line}:${args.character}` : "";
 			const extra = args.query ? ` "${args.query}"` : args.newPath ? ` → ${args.newPath}` : "";
-			return new Text(`${theme.fg("toolTitle", theme.bold("lsp"))} ${theme.fg("muted", `${args.operation} ${args.filePath}${loc}${extra}`)}`, 0, 0);
+			return new Text(`${theme.fg("toolTitle", theme.bold("lsp"))} ${theme.fg("muted", `${args.operation} ${args.filePath ?? args.root}${loc}${extra}`)}`, 0, 0);
 		},
 	});
 }
