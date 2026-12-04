@@ -287,14 +287,15 @@ export default function (pi: ExtensionAPI) {
 			const data = primary.data;
 			let rawResults = [...primary.results];
 			const engineFailures = [...primary.failures];
-			// Default engines failed (e.g. duckduckgo parsing error) → one retry
+			// Default engines failed or returned nothing (duckduckgo answers bot
+			// challenges with an empty HTTP 202, no failure reported) → one retry
 			// on fallback engines. Not on explicit `engines`: caller chose them.
 			const fallback = resolveFallbackEngines(config);
 			if (
 				!params.engines &&
 				fallback &&
 				!(engines ?? "").includes(fallback) &&
-				engineFailures.length > 0
+				(engineFailures.length > 0 || primary.results.length === 0)
 			) {
 				try {
 					const extra = await searchOnce(fallback);
@@ -374,7 +375,7 @@ export default function (pi: ExtensionAPI) {
 				lines.push("", `Engine failures: ${engineFailures.join("; ")}`);
 			}
 			if (fallbackUsed) {
-				lines.push(`Fallback engines queried after failures: ${fallbackUsed}`);
+				lines.push(`Fallback engines queried after failures/no results: ${fallbackUsed}`);
 			}
 
 			return {
