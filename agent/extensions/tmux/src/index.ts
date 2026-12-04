@@ -17,7 +17,7 @@
 
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateTail, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -27,6 +27,7 @@ import { registerBackgroundActivity } from "@pi-ext/tmux-windows/activity";
 import { formatElapsedMMSS, renderBox, SECTION_ORDER, setStackSection } from "@pi-ext/tmux-windows/widget";
 import { blockReason, findBlockedTmuxCommand } from "./guard.ts";
 import { registerResurrect } from "./resurrect.ts";
+import { terminatePaneProcesses } from "./process.ts";
 
 interface PaneInfo {
 	name: string;
@@ -42,6 +43,9 @@ interface PaneRun {
 	fullOutputPath: string;
 	statusPath?: string;
 	scriptPath?: string;
+	timeout?: number;
+	idleTimeout?: number;
+	idleNotified?: boolean;
 	result?: Promise<{ exitCode: number; elapsed: number; fullOutputPath: string }>;
 }
 
@@ -125,8 +129,17 @@ export default function (pi: ExtensionAPI) {
 		for (const run of runs.values()) {
 			if (run.result || !run.statusPath) continue;
 			const gone = !isPaneAlive(run.paneId);
-			if (!gone && !existsSync(run.statusPath)) continue;
-			void finishPane(run, gone ? "closed outside the tool" : "finished").catch(() => {});
+			if (gone || existsSync(run.statusPath)) {
+				void finishPane(run, gone ? "closed outside the tool" : "finished").catch(() => {});
+				continue;
+			}
+			if (run.timeout && Date.now() - run.started >= run.timeout * 1000) {
+				void finishPane(run, "timed out").catch(() => {});
+				continue;
+			}
+			if (run.idleTimeout && !run.idleNotified) {
+				void checkIdle(run);
+			}
 		}
 	};
 	clearInterval(state.sweep);
@@ -178,6 +191,7 @@ export default function (pi: ExtensionAPI) {
 		return JSON.stringify({
 			command: run.command, started: run.started, fullOutputPath: run.fullOutputPath,
 			statusPath: run.statusPath, scriptPath: run.scriptPath, channel,
+			timeout: run.timeout, idleTimeout: run.idleTimeout, idleNotified: run.idleNotified,
 		});
 	}
 
@@ -193,6 +207,9 @@ export default function (pi: ExtensionAPI) {
 				runs.set(window.paneId, {
 					pane: window.tag, paneId: window.paneId, command: data.command, started: data.started,
 					fullOutputPath: data.fullOutputPath, statusPath: data.statusPath, scriptPath: data.scriptPath,
+					timeout: typeof data.timeout === "number" && Number.isFinite(data.timeout) && data.timeout > 0 ? data.timeout : undefined,
+					idleTimeout: typeof data.idleTimeout === "number" && Number.isFinite(data.idleTimeout) && data.idleTimeout > 0 ? data.idleTimeout : undefined,
+					idleNotified: data.idleNotified === true,
 				});
 				// No second wait-for client: the status-file sweep is sufficient.
 				watchers.set(window.paneId, data.channel);
@@ -227,6 +244,27 @@ export default function (pi: ExtensionAPI) {
 		return [...names];
 	};
 
+	async function checkIdle(run: PaneRun) {
+		try {
+			// Native output activity catches repeated/redrawn output, unlike screen comparisons.
+			const result = await api().exec("tmux", ["display-message", "-p", "-t", run.paneId, "#{window_activity}"], { timeout: 5000 });
+			const activity = Number(result.stdout.trim()) * 1000;
+			if (result.code !== 0 || !activity || run.result || run.idleNotified || runs.get(run.paneId) !== run ||
+				Date.now() - Math.max(run.started, activity) < run.idleTimeout! * 1000) return;
+			const channel = watchers.get(run.paneId);
+			if (!channel) return;
+			run.idleNotified = true;
+			// Persist before delivery: a handover or reload must not notify twice.
+			try { setWindowOption(run.paneId, "@pi_run", runMetadata(run, channel)); }
+			catch (error) { run.idleNotified = false; throw error; }
+			api().sendMessage({
+				customType: "tmux_idle", display: true,
+				content: `tmux window '${run.pane}' has produced no output for ${run.idleTimeout}s. Still running; not killed. This idle notification is sent once per run.`,
+				details: { pane: run.pane, command: run.command, idleTimeout: run.idleTimeout },
+			}, { triggerTurn: true, deliverAs: "steer" });
+		} catch { /* Busy server: retry on the next sweep. */ }
+	}
+
 	function finishPane(run: PaneRun, reason = "finished") {
 		if (run.result) return run.result;
 		const pending = (async () => {
@@ -257,6 +295,11 @@ export default function (pi: ExtensionAPI) {
 					errors.push(`placeholder snapshot failed: ${String(fallbackError)}`);
 				}
 			}
+			if (alive) {
+				try { await terminatePaneProcesses(run.paneId); }
+				catch (error) { errors.push(`process cleanup failed: ${String(error)}`); }
+			}
+			if (reason === "timed out") exitCode = 124;
 			// Remove recovery metadata before close; even a failed kill must not
 			// turn a delivered completion into a newly adopted run on restart.
 			try { setWindowOption(run.paneId, "@pi_run", ""); } catch { /* Gone/busy server. */ }
@@ -271,6 +314,8 @@ export default function (pi: ExtensionAPI) {
 			}
 			const result = {
 				exitCode,
+				status: reason === "timed out" ? "timeout" : reason === "finished" ? "finished" : "stopped",
+				timedOut: reason === "timed out",
 				elapsed: Math.round((Date.now() - run.started) / 1000),
 				fullOutputPath: run.fullOutputPath,
 				snapshotSaved,
@@ -318,12 +363,14 @@ export default function (pi: ExtensionAPI) {
 
 	// Quit: run windows would outlive pi with nobody to report to. Other reasons
 	// keep them; the shared state delivers results through the next instance.
-	pi.on("session_shutdown", (event) => {
+	pi.on("session_shutdown", async (event) => {
 		clearInterval(state.widgetTimer);
 		state.widgetTimer = undefined;
 		if (event.reason !== "quit") return;
 		clearInterval(state.sweep);
-		for (const w of ownedWindows("@pi_name")) closeWindow(w.paneId);
+		await Promise.all(ownedWindows("@pi_name").map(async (w) => {
+			try { await terminatePaneProcesses(w.paneId); } finally { closeWindow(w.paneId); }
+		}));
 	});
 
 	// --- helpers ---
@@ -339,7 +386,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function capturePane(paneId: string, lines?: number): Promise<string> {
-		const result = await api().exec("tmux", ["capture-pane", "-t", paneId, "-p", "-J", "-S", lines === undefined ? "-" : `-${lines}`]);
+		const result = await api().exec("tmux", ["capture-pane", "-t", paneId, "-p", "-J", "-S", lines === undefined ? "-" : `-${lines}`], { timeout: 5000 });
 		if (result.code !== 0) throw new Error(`capture-pane failed: ${result.stderr}`);
 
 		let output = stripAnsi(result.stdout);
@@ -356,7 +403,8 @@ export default function (pi: ExtensionAPI) {
 		description:
 			"Manage named tmux windows for long-running processes (dev servers, watchers, etc). Windows open detached in your own tmux session; handed-over child runs become yours. " +
 			"Actions: run (start command in named window), read (capture output), send (send keys like C-c), stop (snapshot and close window), list (show your windows). " +
-			"All commands automatically close their window on completion and deliver exit code + snapshot path in the current session folder. Use the read tool on that path for results.",
+			"All commands automatically close their window on completion and deliver exit code + snapshot path in the current session folder. Use the read tool on that path for results. " +
+			"Optional timeout kills the process tree and reports timeout (exit 124); idle_timeout sends one no-output notification without killing. Both are seconds.",
 		promptGuidelines: [
 			"Use `tmux` run for long-running processes (dev servers, watchers, builds) instead of `bash`.",
 			"Use `bash` only for short-lived commands that complete quickly.",
@@ -388,7 +436,9 @@ export default function (pi: ExtensionAPI) {
 			restart: Type.Optional(
 				Type.Boolean({ description: "Kill existing window before starting (for run action, default: false)" }),
 			),
-			cwd: Type.Optional(Type.String({ description: "Working directory (for run action)" })),
+			cwd: Type.Optional(Type.String({ description: "Working directory (for run action; relative to current project, default: current project)" })),
+			timeout: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "Kill run after this many seconds; completion status timeout, exit 124 (run only)" })),
+			idle_timeout: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "Notify once after no new output for this many seconds; does not kill (run only)" })),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -397,9 +447,13 @@ export default function (pi: ExtensionAPI) {
 
 			switch (action) {
 				case "run": {
-					const { pane, command, restart, cwd } = params;
+					const { pane, command, restart, timeout, idle_timeout } = params;
+					const cwd = resolve(ctx.cwd, params.cwd ?? ".");
 					if (!pane) throw new Error("'pane' is required for run");
 					if (!command) throw new Error("'command' is required for run");
+					for (const value of [timeout, idle_timeout]) {
+						if (value !== undefined && (!Number.isFinite(value) || value <= 0)) throw new Error("Timeouts must be finite, positive seconds");
+					}
 
 					const existing = findPane(pane);
 					if (existing && !restart) {
@@ -412,7 +466,7 @@ export default function (pi: ExtensionAPI) {
 					const dir = await snapshotDirectory(ctx.sessionManager.getSessionDir());
 					const channel = `pi-tmux-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 					const run: PaneRun = {
-						pane, paneId: "", command, started: Date.now(),
+						pane, paneId: "", command, started: Date.now(), timeout, idleTimeout: idle_timeout,
 						fullOutputPath: join(dir, "output.txt"),
 						statusPath: join(dir, "exit-code"),
 						scriptPath: join(dir, "command.sh"),
@@ -430,6 +484,8 @@ trap 'status=$?; printf "%s\\n" "$status" > "$status_file"; tmux wait-for -S "$c
 trap ':' INT
 trap 'exit 129' HUP
 trap 'exit 143' TERM
+# Interactive user-shell startup may cd; enforce cwd after its rc files ran.
+cd -- ${shellQuote(cwd)} || exit
 (
 trap 'wait' EXIT
 ${command}

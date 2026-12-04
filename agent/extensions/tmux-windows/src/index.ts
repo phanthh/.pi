@@ -42,10 +42,22 @@ export function selfPane(): string {
   return pane;
 }
 
+function timedOut(error: unknown): boolean {
+  return error !== null && typeof error === "object" && "code" in error && error.code === "ETIMEDOUT";
+}
+
+/** Read-only queries can be retried even when the server did not answer in time. */
+function query(args: string[]): string {
+  try { return tmux(args); } catch (error) {
+    if (!timedOut(error)) throw error;
+    return tmux(args);
+  }
+}
+
 /** `$N` id of the session holding this process's pane. */
 export function ownSession(): string {
   // Missing pane expands to ""; an empty -t would silently pick another session.
-  const id = tmux(["display-message", "-p", "-t", selfPane(), "#{session_id}"]);
+  const id = query(["display-message", "-p", "-t", selfPane(), "#{session_id}"]);
   if (!id.startsWith("$")) throw new Error(`Own tmux pane ${selfPane()} not found`);
   return id;
 }
@@ -97,30 +109,49 @@ export function createWindow(options: CreateWindowOptions): string {
 
 function createWindowUnlocked(options: CreateWindowOptions): string {
   const session = ownSession();
+  const token = `pi-create-${randomBytes(12).toString("hex")}`;
+  const metadata = {
+    ...options.options, "@pi_create": token, [options.tag.key]: options.tag.value,
+    "automatic-rename": "off", "remain-on-exit": "off", "@pi_owner": selfPane(),
+  };
+  const configure = (target: string) => [
+    ...Object.entries(metadata).flatMap(([key, value]) => [";", "set-option", "-w", "-t", target, key, value]),
+    ";", "rename-window", "-t", target, options.name,
+  ];
+  const recover = (): string | undefined => {
+    // Initial unique name identifies even a new-window whose tagging never ran.
+    // A failed query is NOT absence: throw rather than creating a duplicate.
+    const panes = query(["list-panes", "-a", "-F", "#{pane_id}\t#{window_name}\t#{@pi_create}"]);
+    const pane = panes.split("\n").map((line) => line.split("\t"))
+      .find(([, name, marker]) => name === token || marker === token)?.[0];
+    if (pane) tmux(configure(pane).slice(1));
+    return pane;
+  };
   for (let attempt = 0; ; attempt++) {
-    const indexes = tmux(["list-windows", "-t", session, "-F", "#{window_index}"]).split("\n").map(Number);
+    const indexes = query(["list-windows", "-t", session, "-F", "#{window_index}"]).split("\n").map(Number);
     const target = `${session}:${Math.max(-1, ...indexes) + 1}`;
-    const args = ["new-window", "-d", "-t", target, "-n", options.name];
+    const args = ["new-window", "-d", "-t", target, "-n", token];
     if (options.cwd) args.push("-c", options.cwd);
     args.push("-P", "-F", "#{pane_id}");
     if (options.command) args.push(options.command);
-    const set = (key: string, value: string) => [";", "set-option", "-w", "-t", target, key, value];
-    try {
-      const pane = tmux([
-        ...args,
-        ...Object.entries(options.options ?? {}).flatMap(([key, value]) => set(key, value)),
-        ...set(options.tag.key, options.tag.value),
-        ...set("@pi_owner", selfPane()),
-        ...set("automatic-rename", "off"),
-        // Owners detect completion by the pane disappearing.
-        ...set("remain-on-exit", "off"),
-      ]);
-      if (!pane.startsWith("%")) throw new Error(`Unexpected tmux new-window output: ${pane}`);
-      return pane;
-    } catch (error) {
-      // Another process took the index between list and create.
-      if (attempt < 5 && /index \d+ in use/.test(String((error as { stderr?: string }).stderr))) continue;
-      throw error;
+    for (let retry = 0; ; retry++) {
+      try {
+        const pane = tmux([...args, ...configure(target)]);
+        if (!pane.startsWith("%")) throw new Error(`Unexpected tmux new-window output: ${pane}`);
+        return pane;
+      } catch (error) {
+        if (timedOut(error) || retry > 0) {
+          const pane = recover();
+          if (pane) return pane;
+          // Retry at the SAME index: a late original create cannot make a second window.
+          if (timedOut(error) && retry === 0) continue;
+          throw error;
+        }
+        // Another process took the index between list and create.
+        const stderr = error && typeof error === "object" && "stderr" in error ? String(error.stderr) : "";
+        if (attempt < 5 && /index \d+ in use/.test(stderr)) break;
+        throw error;
+      }
     }
   }
 }
@@ -204,7 +235,7 @@ export interface OwnedWindow {
 export function ownedWindows(tagKey: string, owner = selfPane(), strict = false): OwnedWindow[] {
   let out: string;
   try {
-    out = tmux(["list-panes", "-a", "-F", `#{pane_id}\t#{window_id}\t#{@pi_owner}\t#{${tagKey}}\t#{pane_current_command}`]);
+    out = (strict ? query : tmux)(["list-panes", "-a", "-F", `#{pane_id}\t#{window_id}\t#{@pi_owner}\t#{${tagKey}}\t#{pane_current_command}`]);
   } catch (error) {
     if (strict) throw error;
     return [];
