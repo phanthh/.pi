@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 STATE_DIR = Path.home() / ".local" / "state" / "pr-wait"
-MAX_FAILED_POLLS = 10
+MAX_FAILED_POLLS = 3
+EVENT_STREAM: Any = None
 TRANSIENT = re.compile(
     r"HTTP (5\d\d)|timed? ?out|connection (reset|refused)|EOF|temporar|"
-    r"could not resolve host|TLS handshake|Something went wrong",
+    r"could not resolve host|TLS handshake|Something went wrong|"
+    r"Bad credentials|HTTP 401|Permission denied \(publickey\)|authentication failed",
     re.IGNORECASE,
 )
 BOT_PROGRESS = re.compile(
@@ -64,7 +66,6 @@ query($owner: String!, $name: String!, $number: Int!, $merging: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       url state headRefOid
-      isMergeQueueEnabled @include(if: $merging)
       isInMergeQueue @include(if: $merging)
       mergeQueueEntry @include(if: $merging) {
         id position state enqueuedAt headCommit { ...Checks }
@@ -150,11 +151,24 @@ def fail(message: str, code: int = 2) -> NoReturn:
 
 
 def gh(args: list[str]) -> str:
+    for attempt in range(1, 4):
+        try:
+            return gh_once(args)
+        except GhError as error:
+            if error.retry_at or not error.transient:
+                raise
+            if attempt == 3:
+                raise GhError(f"gh failed after 3 attempts: {error}") from error
+            log(f"gh attempt {attempt}/3 failed: {error}; retrying")
+            time.sleep(attempt)
+    raise AssertionError("unreachable")
+
+
+def gh_once(args: list[str]) -> str:
     proc = subprocess.run(["gh", *args], capture_output=True, text=True)
     if proc.returncode == 0:
         return proc.stdout
-    lines = proc.stderr.strip().splitlines()
-    message = lines[-1] if lines else f"gh exited {proc.returncode}"
+    message = proc.stderr.strip() or f"gh exited {proc.returncode}"
     header, _, _ = proc.stdout.partition("\n\n")
     status, *fields = header.splitlines() or [""]
     headers = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in fields)}
@@ -195,7 +209,8 @@ def graphql(query: str, **variables: str | int | bool) -> Json:
             args += ["-F" if isinstance(value, int) else "-f", f"{key}={value}"]
     result = api(args)
     if result.get("errors") or not result.get("data"):
-        raise GhError(f"GitHub GraphQL did not return complete data: {result.get('errors')}")
+        message = f"GitHub GraphQL did not return complete data: {result.get('errors')}"
+        raise GhError(message, bool(TRANSIENT.search(message)))
     return result["data"]
 
 
@@ -269,6 +284,66 @@ def parse_target(raw: str | None, repo: str | None) -> tuple[str, int]:
     return repo, pr
 
 
+def publish(record: Json) -> None:
+    if EVENT_STREAM is not None:
+        EVENT_STREAM.write(json.dumps(record) + "\n")
+        EVENT_STREAM.flush()
+
+
+def follow(repo: str, pr: int) -> NoReturn:
+    """Replay the owner's events, then follow without making GitHub requests."""
+    path = STATE_DIR / f"{repo.replace('/', '__')}__{pr}"
+    try:
+        handle = open(f"{path}.lock", "r+")
+    except FileNotFoundError:
+        fail(f"no watcher to attach to for {repo}#{pr}")
+    stream = None
+    pid = None
+    try:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                owner_gone = True
+            except BlockingIOError:
+                owner_gone = False
+            if owner_gone and stream is None:
+                fail(f"no watcher to attach to for {repo}#{pr}")
+            if stream is None:
+                handle.seek(0)
+                pid = handle.read().strip()
+                try:
+                    candidate = open(f"{path}.events")
+                    header = candidate.readline()
+                    if header.endswith("\n") and json.loads(header).get("pid") == pid:
+                        stream = candidate
+                    else:
+                        candidate.close()
+                except FileNotFoundError:
+                    pass  # owner is still initializing its event stream
+            if stream is not None:
+                while True:
+                    offset = stream.tell()
+                    line = stream.readline()
+                    if not line.endswith("\n"):
+                        stream.seek(offset)
+                        break
+                    record = json.loads(line)
+                    if "line" in record:
+                        print(record["line"], flush=True)
+                    if "exit" in record:
+                        sys.exit(record["exit"])
+                handle.seek(0)
+                owner_gone = owner_gone or handle.read().strip() != pid
+            if owner_gone:
+                fail(f"watcher {pid or 'unknown'} stopped without a result" if stream else
+                     f"no watcher to attach to for {repo}#{pr}", 1 if stream else 2)
+            time.sleep(1)
+    finally:
+        handle.close()
+        if stream is not None:
+            stream.close()
+
+
 def lock(repo: str, pr: int) -> Any:
     """Hold a per-PR lock for the life of the process. The OS drops it on exit."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -280,8 +355,14 @@ def lock(repo: str, pr: int) -> Any:
         pid = handle.read().strip() or "unknown"
         fail(
             f"pid {pid} already watches {repo}#{pr}, so this watcher exits to avoid "
-            f"duplicate events. If no events reach you from it, run `kill {pid}` and start again."
+            f"duplicate events. Use --attach to follow its output without polling GitHub."
         )
+    global EVENT_STREAM
+    event_path = STATE_DIR / f"{repo.replace('/', '__')}__{pr}.events"
+    # Leave old followers' file descriptors intact across owner restarts.
+    event_path.unlink(missing_ok=True)
+    EVENT_STREAM = open(event_path, "w")
+    publish({"pid": str(os.getpid())})
     handle.seek(0)
     handle.truncate()
     handle.write(str(os.getpid()))
@@ -356,20 +437,22 @@ class Watcher:
         self.target = {"owner": owner, "name": name, "number": pr}
         self.path = STATE_DIR / f"{repo.replace('/', '__')}__{pr}.json"
         self.started = self.cursor = self.observed_at = self.quiet_since = started
-        self.head = self.base_oid = self.merge_state = None
+        self.head = self.base_oid = None
         self.prev_snapshot = None
         self.required: set[str] | None = None
         self.printed: set[str] = set()
         self.reported: set[str] = set()
         self.events = self.act = 0
         self.queue_entry = None
-        self.queue_missing = False
+        self.unstable_state = None
         self.rest_retry_at = 0.0
 
     def say(self, line: str, *, repeat: bool = False) -> None:
         if repeat or line not in self.printed:
             self.printed.add(line)
-            print(f"#{self.pr} {line}", flush=True)
+            message = f"#{self.pr} {line}"
+            print(message, flush=True)
+            publish({"line": message})
 
     def emit(self, key: str, line: str, *, baseline: bool = False, attention: bool = False) -> None:
         if key not in self.reported:
@@ -382,6 +465,7 @@ class Watcher:
     def finish(self, code: int, lines: Sequence[str] = ()) -> NoReturn:
         for line in lines:
             self.say(line)
+        publish({"exit": code})
         sys.exit(code)
 
     def blocker(self, head: str, lines: list[str]) -> None:
@@ -414,13 +498,12 @@ class Watcher:
             rows.extend(contexts["nodes"])
         return collapse_checks(rows, commit["oid"])
 
-    def base_overlap(self, head: str, base_oid: str) -> list[str]:
+    def base_overlap(self, head: str, previous_base: str, base_oid: str) -> list[str]:
         if time.time() < self.rest_retry_at:
             return []
         try:
-            # Compare endpoint lists paths from merge-base(head, base)..base,
-            # not paths from the previous base snapshot (which a rebase absorbed).
-            moved = {f["filename"] for f in api([f"repos/{self.repo}/compare/{head}...{base_oid}"]).get("files", [])}
+            # Only newly landed commits, never cumulative changes since PR's merge base.
+            moved = {f["filename"] for f in api([f"repos/{self.repo}/compare/{previous_base}...{base_oid}"]).get("files", [])}
             if not moved:
                 return []
             files: set[str] = set()
@@ -436,6 +519,8 @@ class Watcher:
                 variables["after"] = page["pageInfo"]["endCursor"]
             return sorted(files & moved)
         except GhError as error:
+            if not error.retry_at:
+                raise
             self.rest_retry_at = error.retry_at
             log(f"could not report base overlap: {error}")
             return []
@@ -450,17 +535,23 @@ class Watcher:
         if entry and previous and entry["id"] != previous["id"]:
             self.finish(1, ["previous merge queue entry was removed and replaced"])
         if not entry:
+            # Queue entries disappear before PR state catches up. Always re-read
+            # before reporting a removal; never reject a PR not yet queued.
+            fresh = graphql(QUERY, **self.target, merging=True)["repository"]["pullRequest"]
+            if fresh["state"] == "MERGED":
+                self.finish(0, [f"merged: {fresh['url']}"])
+            if fresh["state"] == "CLOSED":
+                self.finish(1, [f"closed without merging: {fresh['url']}"])
+            if fresh["mergeQueueEntry"]:
+                self.poll_queue(fresh)
+                return
+            removal = next(iter(fresh["queueEvents"]["nodes"]), {})
+            removed_at = timestamp(removal.get("createdAt"))
+            reason = removal.get("reason") or "unknown reason"
             if removed_at >= since and reason.lower() == "merged":
-                return  # queue removed the entry before the PR state caught up
-            if removed_at >= since:
+                return
+            if (previous or removed_at >= since) and not fresh["isInMergeQueue"]:
                 self.finish(1, [f"removed from merge queue: {reason}"])
-            if not pr["isInMergeQueue"]:
-                if previous:
-                    self.finish(1, ["removed from merge queue"])
-                if self.queue_missing:
-                    detail = f"; last removal: {reason}" if removed_at else ""
-                    self.finish(1, [f"PR is not in the merge queue{detail}"])
-                self.queue_missing = pr["isMergeQueueEnabled"]
             return
         self.queue_entry = entry
         state, position = entry["state"], entry["position"]
@@ -477,9 +568,9 @@ class Watcher:
                 self.finish(1, failed)
 
     def discussion(self, pr: Json, mine: set[str], pushed_at: float) -> tuple[list[str], list[str], list[str]]:
-        def event(node: Json, when: float, line: str) -> None:
+        def event(node: Json, when: float, line: str, *, attention: bool = True) -> None:
             if when > self.cursor:
-                self.emit(f"c:{node['id']}:{when}", line, attention=True)
+                self.emit(f"c:{node['id']}:{when}", line, attention=attention)
                 self.quiet_since = max(self.quiet_since, when)
 
         pending = {r["requestedReviewer"]["login"] for r in pr["reviewRequests"]["nodes"]
@@ -505,7 +596,8 @@ class Watcher:
                 substantive = state == "COMMENTED" and not bot_progress(body, True) and not bot_noop(body)
             if login not in mine and (verdict or substantive):
                 label = state.lower().replace("_", " ")
-                event(review, when, f"review from {login} ({label}): {snippet(body)} {review['url']}")
+                event(review, when, f"review from {login} ({label}): {snippet(body)} {review['url']}",
+                      attention=state != "APPROVED")
 
         for comment in pr["comments"]["nodes"]:
             login, is_bot = who(comment)
@@ -584,6 +676,10 @@ class Watcher:
             log(f"watching {self.repo}#{self.pr} until {self.until}; gating checks: {gate_label}")
             self.required = names
         gating = {n: required.get(n, {"bucket": "pending"}) for n in names} if names else checks
+        # Finish network reads before committing discussion/check event keys:
+        # a retry must not swallow events already printed during a partial poll.
+        base, base_oid = pr["baseRefName"], base_ref["target"]["oid"]
+        touched = self.base_overlap(head, self.base_oid, base_oid) if self.base_oid and base_oid != self.base_oid else []
         fail_lines = []
         for name, row in sorted(gating.items()):
             if row["bucket"] == "fail":
@@ -600,20 +696,21 @@ class Watcher:
         green = gate_done and stable and not fail_lines
 
         mine = {who(pr)[0], data["viewer"]["login"]}
+        before_discussion = self.events
         unresolved, blocking, pending = self.discussion(pr, mine, pushed_at)
+        discussion_changed = self.events > before_discussion
         self.observed_at = sampled
-        base, base_oid = pr["baseRefName"], base_ref["target"]["oid"]
-        if self.base_oid and base_oid != self.base_oid:
-            touched = self.base_overlap(head, base_oid)
-            if touched:
-                more = f" and {len(touched) - 5} more" if len(touched) > 5 else ""
-                self.emit(f"base:{head}:{base_oid}", f"info: {base} moved to {base_oid[:7]} and touches files in this PR: {', '.join(touched[:5])}{more}")
+        if touched:
+            more = f" and {len(touched) - 5} more" if len(touched) > 5 else ""
+            self.emit(f"base:{head}:{base_oid}", f"info: {base} moved to {base_oid[:7]} and touches files in this PR: {', '.join(touched[:5])}{more}")
         self.base_oid = base_oid
         merge_state, review = pr["mergeStateStatus"], pr["reviewDecision"]
         merge_line = f"merge state is {merge_state}: rebase from {base}"
-        if merge_state in ("DIRTY", "BEHIND") and merge_state != self.merge_state:
-            self.emit(f"merge:{merge_state}:{head}:{base_oid}", merge_line, baseline=first)
-        self.merge_state = merge_state
+        state_key = (head, base_oid, merge_state)
+        confirmed = self.unstable_state == state_key
+        self.unstable_state = state_key
+        if merge_state in ("DIRTY", "BEHIND") and confirmed:
+            self.emit(f"merge:{merge_state}:{head}:{base_oid}", merge_line)
 
         summary = f"merge state {merge_state}; review {review or 'not required'}; {len(unresolved)} unresolved threads"
         if pending:
@@ -624,12 +721,19 @@ class Watcher:
             if self.events:
                 self.finish(0)
             return
-        if merge_state == "DIRTY":
-            self.finish(1, [merge_line])
+        if merge_state in ("DIRTY", "BEHIND") and confirmed:
+            if merge_state == "DIRTY" or self.until == "review":
+                self.finish(1, [merge_line])
         if fail_lines:
             self.finish(1, fail_lines)
+        if self.until == "review":
+            # Only discussion and actionable gates wake a parked PR. Approval
+            # remains news here, though it is not an attention event for ready.
+            if discussion_changed:
+                self.finish(0)
+            return
         if self.until == "green":
-            if green:
+            if green and merge_state != "DIRTY":
                 self.finish(0, [f"green on {head[:7]}: {summary}"])
             return
 
@@ -637,11 +741,12 @@ class Watcher:
             self.finish(1, [f"needs attention on {head[:7]}: {summary}"])
         settled = time.time() - self.quiet_since >= self.settle
         if not merge_state or merge_state == "UNKNOWN":
-            if not first and settled:
+            if confirmed and settled and gate_done:
                 self.finish(1, [f"cannot verify readiness on {head[:7]}: GitHub merge state is UNKNOWN"])
             return
-        if merge_state == "BEHIND":
-            self.blocker(head, [merge_line])
+        if merge_state in ("DIRTY", "BEHIND"):
+            if confirmed:
+                self.blocker(head, [merge_line])
             return
         if not green:
             return
@@ -675,12 +780,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="pr-wait", description="Watch a GitHub PR and print one line per real event.")
     parser.add_argument("pr", nargs="?", help="PR number or URL")
     parser.add_argument("--repo", help="owner/name (default: from the URL or the current checkout)")
-    parser.add_argument("--until", choices=("green", "ready", "any-change", "merged"), default="ready")
+    parser.add_argument("--until", choices=("green", "ready", "any-change", "review", "merged"), default="ready")
+    parser.add_argument("--attach", action="store_true", help="follow an existing watcher's events and exit status without polling GitHub")
     parser.add_argument("--interval", type=int, default=120, help="seconds between polls (default 120, min 5)")
     parser.add_argument("--settle", type=int, default=300, help="ready: quiet seconds on the head before exit 0 (default 300)")
     args = parser.parse_args()
     started = time.time()
     repo, pr = parse_target(args.pr, args.repo)
+    if args.attach:
+        follow(repo.lower(), pr)
     _lock = lock(repo.lower(), pr)
     Watcher(repo, pr, args.until, max(args.interval, 5), max(args.settle, 0), started).run()
 
@@ -689,4 +797,5 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
+        publish({"exit": 130})
         sys.exit(130)
