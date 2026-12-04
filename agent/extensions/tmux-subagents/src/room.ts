@@ -40,6 +40,12 @@ export interface Member {
 export interface RoomMessage {
   /** Durable inbox filename, acknowledged when Pi consumes the custom message. */
   inboxId?: string;
+  /** Pin named addresses to a run; optional for legacy mailbox files. */
+  recipientId?: string;
+  /** Sender-process sequence; timestamp remains authoritative across processes. */
+  sequence?: number;
+  /** Delivery-failure receipts must never generate another receipt. */
+  notDelivered?: boolean;
   from: string;
   to: string;
   body: string;
@@ -104,13 +110,18 @@ export function readMembers(room: string): Member[] {
     .sort((a, b) => a.startedAt - b.startedAt);
 }
 
+const SEQUENCE_KEY = Symbol.for("pi-tmux-subagents/room-sequence");
+const sequenceGlobal = globalThis as typeof globalThis & { [SEQUENCE_KEY]?: { value: number } };
+const sequence = sequenceGlobal[SEQUENCE_KEY] ??= { value: 0 };
+
 /** Queue a message in `to`'s inbox. */
 export function postMessage(room: string, message: RoomMessage): void {
   const dir = join(room, "inbox", fileName(message.to));
   mkdirSync(dir, { recursive: true });
   // Timestamp prefix keeps delivery order; random suffix avoids collisions.
   const inboxId = `${String(message.ts).padStart(15, "0")}-${randomBytes(6).toString("hex")}`;
-  writeAtomic(join(dir, `${inboxId}.json`), { ...message, inboxId });
+  const recipientId = message.recipientId ?? (message.to !== HOST ? readMember(room, message.to)?.id : undefined);
+  writeAtomic(join(dir, `${inboxId}.json`), { ...message, recipientId, sequence: ++sequence.value, inboxId });
 }
 
 // Keep queued steering durable until session persistence, not merely sendMessage.
@@ -139,33 +150,59 @@ export function acknowledgePersistedInbox(room: string, name: string, getEntries
   if (!unread.size) return;
   for (const entry of getEntries()) {
     if (entry.type !== "custom_message") continue;
-    const message = entry as { type: string; customType?: string; details?: { inboxId?: string } };
+    const message = entry as { type: string; customType?: string; details?: { inboxId?: string; inboxIds?: string[] } };
     if (message.customType !== "room_message" && message.customType !== "subagent_ping") continue;
-    const id = message.details?.inboxId;
-    if (id && unread.has(id)) acknowledgeInbox(room, name, id);
+    for (const id of message.details?.inboxIds ?? [message.details?.inboxId]) {
+      if (id && unread.has(id)) acknowledgeInbox(room, name, id);
+    }
   }
 }
 
 /** Queue oldest first; acknowledge only once Pi persists each consumed message. */
-export function drainInbox(room: string, name: string, deliver: (message: RoomMessage) => void): number {
+export function drainInbox(room: string, name: string, deliver: (messages: RoomMessage[]) => void, recipientId?: string): number {
   const dir = join(room, "inbox", fileName(name));
-  let count = 0;
+  const messages: RoomMessage[] = [];
   for (const file of jsonFiles(dir)) {
     const path = join(dir, file);
     if (inFlight.has(path)) continue;
     const message = readJson<RoomMessage>(path);
     if (!message) { rmSync(path, { force: true }); continue; }
+    if (recipientId && message.recipientId && message.recipientId !== recipientId) {
+      returnUndelivered(room, name, "The original recipient run ended; the name was reused.", message.recipientId);
+      continue;
+    }
     message.inboxId = file.slice(0, -5); // Includes mail written by older versions.
     inFlight.add(path);
-    try {
-      deliver(message);
-      count++;
-    } catch (error) {
-      inFlight.delete(path);
+    messages.push(message);
+  }
+  if (messages.length) {
+    messages.sort((a, b) => a.ts - b.ts || a.from.localeCompare(b.from) || (a.sequence ?? 0) - (b.sequence ?? 0));
+    try { deliver(messages); }
+    catch (error) {
+      for (const message of messages) inFlight.delete(join(dir, `${message.inboxId}.json`));
       throw error;
     }
   }
-  return count;
+  return messages.length;
+}
+
+/** Includes custom steering already queued in Pi but not yet persisted. */
+export function inboxMessageCount(room: string, name: string): number {
+  return jsonFiles(join(room, "inbox", fileName(name))).length;
+}
+
+/** Return unread mail explicitly; never silently discard a sender's decision. */
+export function returnUndelivered(room: string, name: string, reason: string, recipientId?: string): void {
+  const dir = join(room, "inbox", fileName(name));
+  for (const file of jsonFiles(dir)) {
+    const message = readJson<RoomMessage>(join(dir, file));
+    if (!message || (recipientId && message.recipientId && message.recipientId !== recipientId)) continue;
+    if (!message.notDelivered) postMessage(room, {
+      from: name, to: message.from, ts: Date.now(), notDelivered: true,
+      body: `NOT DELIVERED: message ${message.inboxId ?? file.slice(0, -5)} sent ${new Date(message.ts).toISOString()} to "${name}". ${reason} Resume the recipient with current instructions if still needed.\n\nOriginal message:\n${message.body}`,
+    });
+    acknowledgeInbox(room, name, file.slice(0, -5));
+  }
 }
 
 /**
@@ -183,6 +220,7 @@ export interface Target {
   to: string;
   /** Sender's name in that room. */
   from: string;
+  recipientId?: string;
 }
 
 const running = (room: string | undefined, except?: string) =>
@@ -192,32 +230,33 @@ const running = (room: string | undefined, except?: string) =>
 export function resolveTargets(s: Scopes, to: string): { targets: Target[] } | { error: string } {
   const children = running(s.own);
   const siblings = running(s.up, s.self);
-  const inOwn = (to: string): Target => ({ room: s.own!, to, from: HOST });
-  const inUp = (to: string): Target => ({ room: s.up!, to, from: s.self });
+  const inOwn = (to: string): Target => ({ room: s.own!, to, from: HOST, recipientId: readMember(s.own!, to)?.id });
+  const inUp = (to: string): Target => ({ room: s.up!, to, from: s.self, recipientId: to !== HOST ? readMember(s.up!, to)?.id : undefined });
   const reachable = [...(s.up ? [HOST] : []), ...siblings, ...children];
   if (to === "all") {
     const targets = [...(s.up ? [inUp(HOST)] : []), ...siblings.map(inUp), ...children.map(inOwn)];
     return targets.length ? { targets } : { error: "Nobody to message: no parent and no running siblings or children." };
   }
   if (to === HOST) return s.up ? { targets: [inUp(HOST)] } : { error: "You have no parent: you are the root agent." };
-  if (to === s.self) return { error: "Cannot message yourself." };
   const child = children.includes(to);
   const sibling = siblings.includes(to);
   if (child && sibling) return { error: `"${to}" is both your child and your sibling; rename one of them.` };
   if (child) return { targets: [inOwn(to)] };
   if (sibling) return { targets: [inUp(to)] };
+  if (to === s.self) return { error: "Cannot message yourself." };
   const known = (s.own && readMember(s.own, to)) || (s.up && readMember(s.up, to));
   if (known) return { error: `"${to}" is ${known.status}; it cannot receive messages.` };
   return { error: `Nobody named "${to}". Reachable: ${reachable.join(", ") || "(none)"}.` };
 }
 
 export function formatRoomMessage(m: RoomMessage): string {
+  const origin = `[room from=${JSON.stringify(m.from)} to=${JSON.stringify(m.to)} sent=${new Date(m.ts).toISOString()} sequence=${m.sequence ?? "legacy"} id=${m.inboxId ?? "legacy"}]`;
   const reply = `room({ action: "send", to: "${m.from}", message: "..." })`;
   if (m.ping) {
-    return `"${m.from}" needs help:\n\n${m.body}\n\nIt is blocked until you answer. Reply with ${reply}; it then continues its task.`;
+    return `${origin}\n"${m.from}" needs help:\n\n${m.body}\n\nIt is blocked until you answer. Reply with ${reply}; it then continues its task.`;
   }
   const scope = m.broadcast ? "to everyone" : "to you";
-  return `Message from "${m.from}" ${scope}:\n\n${m.body}\n\nReply only if useful: ${reply}.`;
+  return `${origin}\nMessage from "${m.from}" ${scope}:\n\n${m.body}\n\nReply only if useful: ${reply}.`;
 }
 
 /** Queue `body` for every target of `to`. Throws when `to` reaches nobody. */
@@ -225,13 +264,20 @@ export function sendRoom(s: Scopes, to: string, body: string, extra: Partial<Roo
   const resolved = resolveTargets(s, to);
   if ("error" in resolved) throw new Error(resolved.error);
   const ts = Date.now();
-  for (const t of resolved.targets) postMessage(t.room, { from: t.from, to: t.to, body, ts, broadcast: to === "all", ...extra });
+  for (const t of resolved.targets) {
+    postMessage(t.room, { from: t.from, to: t.to, body, ts, broadcast: to === "all", ...extra, recipientId: t.recipientId });
+    // Close the race where the host ended the recipient after target resolution.
+    const member = t.to !== HOST ? readMember(t.room, t.to) : undefined;
+    if (member && (member.status !== "running" || member.id !== t.recipientId)) {
+      returnUndelivered(t.room, t.to, `Recipient is ${member.status}, or its name was reused.`, t.recipientId);
+    }
+  }
   return resolved.targets;
 }
 
 export const ROOM_TOOL_DESCRIPTION =
   `The only way to message other agents. Reach your parent ("${HOST}"; subagents only), your running siblings, and ` +
-  'your running subagents (children) by name, or "all" of them. action "members" lists them, plus finished ones, ' +
+  'your running subagents (children) by name, or "all" of them. action "wait" marks deliberate waiting (suppresses idle nags until your next turn); action "members" lists members, plus finished ones, ' +
   "with task and status. " +
   'action "send" queues `message` for `to`; it arrives as a message in their session within ~1s and wakes them. ' +
   "Sending never waits for a reply: keep working, replies arrive as your next messages. Finished agents cannot " +
@@ -240,6 +286,7 @@ export const ROOM_TOOL_DESCRIPTION =
 
 export interface RoomActivity {
   busy: boolean;
+  waiting?: boolean;
   tools: Array<{ name: string; startedAt: number }>;
 }
 
@@ -249,12 +296,16 @@ export function publishRoomActivity(room: string, name: string, activity: RoomAc
   writeAtomic(join(dir, `${fileName(name)}.json`), activity);
 }
 
+export function isRoomWaiting(room: string, name: string): boolean {
+  return readJson<RoomActivity>(join(room, "activity", `${fileName(name)}.json`))?.waiting === true;
+}
+
 export function roomDeliveryStatus(target: Target): string {
   const activity = readJson<RoomActivity>(join(target.room, "activity", `${fileName(target.to)}.json`));
-  if (activity && !activity.busy) return `delivered: ${target.to} (idle)`;
+  if (activity && !activity.busy) return `queued: ${target.to} idle (awaiting consumption)`;
   const tool = activity?.tools[0];
   return tool
-    ? `queued: ${target.to} busy in ${tool.name} for ${Math.max(0, Math.floor((Date.now() - tool.startedAt) / 1000))}s`
+    ? `queued: ${target.to} busy in ${tool.name} for ${Math.max(0, Math.floor((Date.now() - tool.startedAt) / 1000))}s; steer at next tool boundary`
     : `queued: ${target.to} ${activity ? "busy in agent turn" : "activity unknown"}`;
 }
 

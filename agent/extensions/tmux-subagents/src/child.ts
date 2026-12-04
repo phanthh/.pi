@@ -12,7 +12,7 @@ import { Box, Text } from "@earendil-works/pi-tui";
 import { writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import { createSubagentActivityRecorder } from "./activity.ts";
-import { drainInbox, formatRoomMessage, HOST, postMessage } from "./room.ts";
+import { acknowledgePersistedInbox, drainInbox, formatRoomMessage, HOST, inboxMessageCount, postMessage, readMember, returnUndelivered } from "./room.ts";
 
 const INBOX_INTERVAL_KEY = Symbol.for("pi-tmux-subagents/child-inbox-interval");
 
@@ -152,9 +152,15 @@ export default function (pi: ExtensionAPI) {
   let finishing = false;
 
   pi.on("session_start", (_event, ctx) => {
+    const requested = process.env.PI_SUBAGENT_SESSION;
+    const actual = ctx.sessionManager.getSessionFile();
+    if (requested && actual) writeFileSync(`${requested}.session-path`, actual);
     // Resume and project defaults can omit codemode; keep the role's other tools unchanged.
     const activeTools = pi.getActiveTools();
     if (!activeTools.includes("codemode")) pi.setActiveTools([...activeTools, "codemode"]);
+    if (process.env.PI_ROOM && subagentName) {
+      acknowledgePersistedInbox(process.env.PI_ROOM, subagentName, () => ctx.sessionManager.getEntries());
+    }
     recorder.sessionStart();
     toolNames = pi.getAllTools().map((t) => t.name).sort();
     denied = parseDeniedTools(deniedToolsValue);
@@ -188,7 +194,8 @@ export default function (pi: ExtensionAPI) {
     if (finishing) return; // Preserve explicit subagent_done summary/handover metadata.
     const delivered = drainChildInbox();
     const errorInfo = findLatestAssistantError(lastMessages);
-    const shouldExit = !event.aborted && delivered === 0 && !ctx.hasPendingMessages() && (autoExit || !!errorInfo) &&
+    const unread = room && subagentName ? inboxMessageCount(room, subagentName) : 0;
+    const shouldExit = !event.aborted && delivered === 0 && unread === 0 && !ctx.hasPendingMessages() && (autoExit || !!errorInfo) &&
       shouldAutoExitOnAgentEnd(userTookOver, lastMessages, runningChildCount(), awaitingReply);
 
     if (shouldExit) {
@@ -227,10 +234,17 @@ export default function (pi: ExtensionAPI) {
     recorder.toolExecutionUpdate((event as any).toolCallId, (event as any).toolName),
   );
   pi.on("tool_result", (event) => recorder.toolResult((event as any).toolCallId, (event as any).toolName));
-  pi.on("tool_execution_end", (event) =>
-    recorder.toolExecutionEnd((event as any).toolCallId, (event as any).toolName),
-  );
-  pi.on("session_shutdown", (event) => {
+  pi.on("tool_execution_end", (event) => {
+    recorder.toolExecutionEnd((event as any).toolCallId, (event as any).toolName);
+    drainChildInbox();
+  });
+  pi.on("turn_end", () => { drainChildInbox(); });
+  pi.on("session_shutdown", (event, ctx) => {
+    if (event.reason !== "reload" && process.env.PI_ROOM && subagentName &&
+      readMember(process.env.PI_ROOM, subagentName)?.id === process.env.PI_SUBAGENT_ID) {
+      acknowledgePersistedInbox(process.env.PI_ROOM, subagentName, () => ctx.sessionManager.getEntries());
+      returnUndelivered(process.env.PI_ROOM, subagentName, "Recipient session ended before consumption.", process.env.PI_SUBAGENT_ID);
+    }
     clearInterval((globalThis as any)[INBOX_INTERVAL_KEY]);
     recorder.sessionShutdown((event as any).reason);
   });
@@ -241,14 +255,16 @@ export default function (pi: ExtensionAPI) {
   clearInterval(g[INBOX_INTERVAL_KEY]);
   function drainChildInbox(): number {
     if (!room || !subagentName) return 0;
+    if (readMember(room, subagentName)?.id !== process.env.PI_SUBAGENT_ID) return 0;
     try {
-      return drainInbox(room, subagentName, (message) => {
-        if (message.from === HOST) awaitingReply = false;
+      return drainInbox(room, subagentName, (messages) => {
+        if (messages.some((message) => message.from === HOST)) awaitingReply = false;
         pi.sendMessage(
-          { customType: "room_message", content: formatRoomMessage(message), display: true, details: message },
+          { customType: "room_message", content: messages.map(formatRoomMessage).join("\n\n---\n\n"), display: true,
+            details: { inboxIds: messages.map((m) => m.inboxId), messages } },
           { triggerTurn: true, deliverAs: "steer" },
         );
-      });
+      }, process.env.PI_SUBAGENT_ID);
     } catch { return 0; }
   }
   if (room && subagentName) {
@@ -312,6 +328,11 @@ export default function (pi: ExtensionAPI) {
       keepWindows: Type.Optional(Type.Boolean({ description: "Hand live tmux-tool run windows to the parent instead of blocking completion" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (room && subagentName) {
+        acknowledgePersistedInbox(room, subagentName, () => ctx.sessionManager.getEntries());
+        const unread = drainChildInbox();
+        if (unread || inboxMessageCount(room, subagentName) || ctx.hasPendingMessages()) throw new Error("Unread or queued messages must be consumed before finishing. Read your next messages; call subagent_done again afterward.");
+      }
       const pending = pendingChildrenError("finishing", runningChildCount(params.keepWindows));
       if (pending) throw new Error(`${pending.message} Then call subagent_done.`);
       const sessionFile = process.env.PI_SUBAGENT_SESSION;

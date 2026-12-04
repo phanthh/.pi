@@ -45,9 +45,9 @@ import {
   type ActivityReadResult,
   type SubagentActivityState,
 } from "./activity.ts";
-import { findLastAssistantMessage, getNewEntries } from "./session.ts";
+import { findLastAssistantMessage, getNewEntries, resolveSessionFile } from "./session.ts";
 import { preflightAuth } from "./auth.ts";
-import { isProviderRefusal } from "./refusal.ts";
+import { isProviderRefusal, isRetryableModelAccessError } from "./refusal.ts";
 import { recordRunUsage } from "./usage.ts";
 import {
   acknowledgePersistedInbox,
@@ -56,12 +56,15 @@ import {
   formatRoster,
   HOST,
   liveSessionPid,
+  isRoomWaiting,
   ROOM_TOOL_DESCRIPTION,
   type Scopes,
   sendRoom,
   type Member,
   pruneRooms,
   readMembers,
+  readMember,
+  returnUndelivered,
   roomDir,
   roomDeliveryStatus,
   publishRoomActivity,
@@ -283,6 +286,7 @@ interface RunningSubagent {
   activityFile?: string;
   activity?: SubagentActivityState;
   abortController?: AbortController;
+  completion?: Promise<void>;
   stopRequested?: boolean;
   interactive: boolean;
   /** caller_ping delivered, no reply from us yet. */
@@ -302,8 +306,8 @@ let hostRoom: string | null = null;
 const RESULT_LIMIT = 4000;
 
 /** Running member with this name but another session: names are room addresses. */
-function nameTaken(name: string, sessionFile: string): boolean {
-  return [...runningSubagents.values()].some((c) => c.name === name && c.sessionFile !== sessionFile);
+function nameTaken(name: string, sessionFile: string, replacingId?: string): boolean {
+  return [...runningSubagents.values()].some((c) => c.id !== replacingId && c.name === name && c.sessionFile !== sessionFile);
 }
 
 function memberOf(running: RunningSubagent): Member {
@@ -323,10 +327,14 @@ function memberOf(running: RunningSubagent): Member {
   };
 }
 
-function endMember(running: Pick<RunningSubagent, "name">, status: Member["status"], result?: string): void {
+function endMember(running: Pick<RunningSubagent, "name" | "id">, status: Member["status"], result?: string): void {
   if (!hostRoom) return;
   try {
-    updateMember(hostRoom, running.name, { status, endedAt: Date.now(), result: result?.slice(0, RESULT_LIMIT) });
+    // An old watch may finish after the name was reused by a new run.
+    const member = readMember(hostRoom, running.name);
+    if (member?.id !== running.id) return;
+    updateMember(hostRoom, running.name, { status, sessionFile: resolveSessionFile(member.sessionFile, join(agentConfigDir(), "sessions")), endedAt: Date.now(), result: result?.slice(0, RESULT_LIMIT) });
+    returnUndelivered(hostRoom, running.name, `Recipient ${status}.`, running.id);
   } catch {}
 }
 let widgetInterval: ReturnType<typeof setInterval> | null = null;
@@ -465,7 +473,7 @@ function startStatusRefresh(pi: ExtensionAPI) {
         interactive: running.interactive,
         snapshot,
         pendingChildren: running.activity?.pendingChildren ?? 0,
-        awaitingReply: running.awaitingReply,
+        awaitingReply: running.awaitingReply || (hostRoom ? isRoomWaiting(hostRoom, running.name) : false),
         steeredFor: running.idleSteeredFor,
         now,
       })) {
@@ -572,12 +580,16 @@ export function buildChildScript(o: {
   const stderrWriter = `const fs = require("node:fs"); let tail = Buffer.alloc(0); const file = process.argv[1]; fs.writeFileSync(file, tail); process.stdin.on("data", chunk => { tail = Buffer.concat([tail, chunk]).subarray(-65536); fs.writeFileSync(file, tail); });`;
   lines.push(`exec 3> >(node -e ${shellEscape(stderrWriter)} ${shellEscape(`${o.sessionFile}.stderr`)})`);
   lines.push("stderr_pid=$!");
-  lines.push(`${env.join(" ")} ${parts.join(" ")} 2>&3 3>&-`);
+  lines.push(`{ ${env.join(" ")} ${parts.join(" ")} 3>&-; } 2>&3`);
   lines.push("child_status=$?");
   // Publish process exit before waiting: descendants may have inherited stderr's pipe.
   lines.push(`echo "$child_status" > ${statusFile}`);
+  const crashWriter = `const fs = require("node:fs"); const os = require("node:os"); const file = process.argv[1]; const code = Number(process.argv[2]); if (code && !fs.existsSync(file + ".exit")) { const signal = Object.entries(os.constants.signals).find(([, n]) => n === code - 128)?.[0]; let stderrTail = ""; try { stderrTail = fs.readFileSync(file + ".stderr", "utf8").slice(-65536).split("\\n").slice(-30).join("\\n"); } catch {} fs.writeFileSync(file + ".exit", JSON.stringify({ type: "error", crash: true, exitCode: code, signal, stderrTail, errorMessage: "Subagent process exited " + code + (signal ? " (" + signal + ")" : "") })); }`;
+  lines.push(`node -e ${shellEscape(crashWriter)} ${shellEscape(o.sessionFile)} "$child_status"`);
   lines.push("exec 3>&-", 'wait "$stderr_pid"');
-  if (spec.lead) lines.push(`tmux kill-session -t "$(tmux display-message -p -t "$TMUX_PANE" '#{session_id}')"`);
+  // Preserve crash-owned runs for the parent's inventory/manual recovery. The
+  // watcher closes this surface; a restarted parent also adopts the status file.
+  if (spec.lead) lines.push(`tmux wait-for ${shellEscape(`pi-subagent-reaped-${o.id}`)}`);
   return lines.join("\n") + "\n";
 }
 
@@ -719,6 +731,12 @@ async function resumeChild(spec: LaunchSpec, sessionFile: string, message: strin
   ctx: Pick<ExtensionContext, "modelRegistry" | "sessionManager">, signal = moduleAbortSignal(), task = message ?? "resumed session",
   replacingId?: string): Promise<RunningSubagent> {
   const tracked = () => [...runningSubagents.values()].some((child) => child.sessionFile === sessionFile && child.id !== replacingId);
+  if (tracked() && !liveSessionPid(sessionFile) && (existsSync(`${sessionFile}.exit`) || existsSync(`${sessionFile}.status`))) {
+    // The process can die just before the 1s watcher tick. Finish that watcher
+    // (including cost, handover and roster cleanup) instead of rejecting recovery.
+    const old = [...runningSubagents.values()].find((child) => child.sessionFile === sessionFile && child.id !== replacingId);
+    await old?.completion;
+  }
   if (tracked()) throw new Error("Session is still tracked as running/finishing; wait for completion or stop it first.");
   if (resumingSessions.has(sessionFile)) throw new Error("Session resume already in progress.");
   resumingSessions.add(sessionFile);
@@ -728,7 +746,7 @@ async function resumeChild(spec: LaunchSpec, sessionFile: string, message: strin
     if (tracked()) throw new Error("Session is already tracked by another watcher.");
     const pid = liveSessionPid(sessionFile);
     if (pid) throw new Error(`Session already open in live process ${pid}.`);
-    if (nameTaken(spec.name, sessionFile)) throw new Error(`A running subagent is already named "${spec.name}".`);
+    if (nameTaken(spec.name, sessionFile, replacingId)) throw new Error(`A running subagent is already named "${spec.name}".`);
     const artifactDir = artifactDirFor(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId());
     const promptArgs: string[] = [];
     if (message) {
@@ -783,8 +801,11 @@ async function watchSubagent(
         : result.reason === "closed"
           ? "Sub-agent closed without calling subagent_done."
           : "Sub-agent exited without output";
-    let summary = result.summary ?? (existsSync(sessionFile)
-      ? (findLastAssistantMessage(getNewEntries(sessionFile, 0), !result.errorMessage) ?? fallback)
+    const actualSessionFile = resolveSessionFile(sessionFile, join(agentConfigDir(), "sessions"));
+    const spec = readLaunchSpec(sessionFile);
+    if (actualSessionFile !== sessionFile && spec && !readLaunchSpec(actualSessionFile)) writeLaunchSpec(actualSessionFile, spec);
+    let summary = result.summary ?? (existsSync(actualSessionFile)
+      ? (findLastAssistantMessage(getNewEntries(actualSessionFile, 0), !result.errorMessage) ?? fallback)
       : fallback);
     if (result.handedOverWindows?.length) {
       summary += `\n\nHanded tmux windows to you: ${result.handedOverWindows.join(", ")}. ` +
@@ -799,7 +820,7 @@ async function watchSubagent(
       name,
       task,
       summary,
-      sessionFile,
+      sessionFile: actualSessionFile,
       exitCode: result.exitCode,
       elapsed,
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
@@ -818,6 +839,7 @@ async function watchSubagent(
       exitCode: 1,
       elapsed,
       error: err?.message ?? String(err),
+      sessionFile: resolveSessionFile(sessionFile, join(agentConfigDir(), "sessions")),
     };
   }
 }
@@ -850,17 +872,28 @@ function trackSubagent(pi: ExtensionAPI, running: RunningSubagent) {
   startWidgetRefresh();
   startStatusRefresh(pi);
 
-  watchSubagent(running, abort.signal)
+  running.completion = watchSubagent(running, abort.signal)
     .then(async (result) => {
       if (signal.aborted || running.stopRequested) return;
-      closeChild(running);
+      if (result.exitCode !== 0 || result.errorMessage) {
+        const runs = ownedWindows("@pi_name", running.surface, true);
+        if (runs.length) result.summary += `\n\nLive runs still owned by failed child (owner ${running.surface}${running.sessionId ? `, session ${running.sessionId}` : ""}):\n` +
+          runs.map((run) => `• ${run.tag}: pane ${run.paneId}; command ${run.command}`).join("\n") +
+          "\nChild surface retained. Ownership/control was NOT transferred; recover or clean up manually in tmux.";
+        else closeChild(running);
+      } else closeChild(running);
       // Per run (fallback resume = new run): this leg's cost lands even if the next leg fails.
-      try { recordRunUsage(pi, running, latestCtx); } catch {}
-      const saved = readLaunchSpec(running.sessionFile);
-      if (result.errorMessage && isProviderRefusal(result.errorMessage) && saved?.fallbackModel && !saved.fallbackUsed && latestCtx) {
-        // Consume budget durably before any await: restart/reload cannot switch twice.
-        const attempted = { ...saved, fallbackUsed: true, fallbackFrom: saved.model };
-        writeLaunchSpec(running.sessionFile, attempted);
+      try { recordRunUsage(pi, { ...running, sessionFile: result.sessionFile ?? running.sessionFile }, latestCtx); } catch {}
+      const recoverySessionFile = result.sessionFile ?? running.sessionFile;
+      const saved = readLaunchSpec(recoverySessionFile) ?? readLaunchSpec(running.sessionFile);
+      const retryAccess = !!result.errorMessage && isRetryableModelAccessError(result.errorMessage) && !saved?.modelAccessRetryUsed;
+      const switchModel = !!result.errorMessage && isProviderRefusal(result.errorMessage) && !!saved?.fallbackModel && !saved.fallbackUsed;
+      if (saved && (retryAccess || switchModel) && latestCtx) {
+        // Consume budget durably before any await: reload/manual resume cannot retry twice.
+        const attempted = retryAccess ? { ...saved, modelAccessRetryUsed: true }
+          : { ...saved, fallbackUsed: true, fallbackFrom: saved.model };
+        writeLaunchSpec(recoverySessionFile, attempted);
+        if (recoverySessionFile !== running.sessionFile) writeLaunchSpec(running.sessionFile, attempted);
         try {
           // closeChild signals termination; wait for the actual writer to leave /proc.
           const deadline = Date.now() + 5000;
@@ -868,16 +901,17 @@ function trackSubagent(pi: ExtensionAPI, running: RunningSubagent) {
             await new Promise((resolve) => setTimeout(resolve, 50));
             signal.throwIfAborted();
           }
-          const next = await resumeChild({ ...attempted, model: saved.fallbackModel }, running.sessionFile, "continue", latestCtx, signal, running.task, running.id);
+          const next = await resumeChild({ ...attempted, model: retryAccess ? saved.model : saved.fallbackModel }, recoverySessionFile, "continue", latestCtx, signal, running.task, running.id);
           runningSubagents.delete(running.id);
           trackSubagent(pi, next);
           updateWidget();
           return; // Only the final attempt delivers completion.
         } catch (error) {
           if (signal.aborted || running.stopRequested) return;
-          result.summary += `\n\nFallback to ${saved.fallbackModel} could not start: ${error instanceof Error ? error.message : String(error)}`;
+          result.summary += `\n\n${retryAccess ? "Model-access retry" : `Fallback to ${saved.fallbackModel}`} could not start: ${error instanceof Error ? error.message : String(error)}`;
         }
       }
+      if (saved?.modelAccessRetryUsed) result.summary += "\n\nTemporary model-access verification retried once in the same session/model.";
       if (saved?.fallbackUsed && saved.fallbackFrom && saved.model !== saved.fallbackFrom) {
         result.summary += `\n\nModel switch: ${saved.fallbackFrom} → ${saved.model} (provider refusal; automatic fallback used once).`;
       }
@@ -1008,7 +1042,7 @@ function adoptHandoff(pi: ExtensionAPI): void {
   const parked = g[RELOAD_HANDOFF_KEY] as RunningSubagent[] | undefined;
   delete g[RELOAD_HANDOFF_KEY];
   if (!parked?.length || !isTmuxAvailable()) return;
-  const lost: Array<Pick<RunningSubagent, "name" | "sessionFile">> = [];
+  const lost: Array<Pick<RunningSubagent, "id" | "name" | "sessionFile">> = [];
   for (const running of parked) {
     if (runningSubagents.has(running.id)) continue;
     if (!isPaneAlive(running.surface) && !liveSessionPid(running.sessionFile) && !existsSync(`${running.sessionFile}.exit`)) {
@@ -1022,7 +1056,7 @@ function adoptHandoff(pi: ExtensionAPI): void {
   reportLost(pi, lost);
 }
 
-function reportLost(pi: ExtensionAPI, lost: Array<Pick<RunningSubagent, "name" | "sessionFile">>): void {
+function reportLost(pi: ExtensionAPI, lost: Array<Pick<RunningSubagent, "id" | "name" | "sessionFile">>): void {
   if (!lost.length) return;
   const lines = lost.map((member) => {
     const diagnostic = `Exit code ${readStatusSidecar(member.sessionFile)} (-1 = unknown).\n${silentDeath(member.sessionFile)}`;
@@ -1044,7 +1078,7 @@ function adoptRoomMembers(pi: ExtensionAPI): void {
   if (!hostRoom || !isTmuxAvailable()) return;
   const ownedPanes = new Set(ownedWindows("@pi_subagent").map((w) => w.paneId));
   const sessions = new Set(ownedSessions());
-  const lost: Array<Pick<RunningSubagent, "name" | "sessionFile">> = [];
+  const lost: Array<Pick<RunningSubagent, "id" | "name" | "sessionFile">> = [];
   for (const member of readMembers(hostRoom)) {
     if (member.status !== "running" || runningSubagents.has(member.id)) continue;
     const owned = member.sessionId ? sessions.has(member.sessionId) : ownedPanes.has(member.surface);
@@ -1074,29 +1108,35 @@ function adoptRoomMembers(pi: ExtensionAPI): void {
   reportLost(pi, lost);
 }
 
+let hostInboxDrain: (() => void) | undefined;
+
 /** Child → host room messages (incl. caller_ping) steer into this session. */
 function startHostInbox(pi: ExtensionAPI): void {
   const g = globalThis as any;
   clearInterval(g[HOST_INBOX_INTERVAL_KEY]);
   const room = hostRoom;
   if (!room) return;
-  g[HOST_INBOX_INTERVAL_KEY] = setInterval(() => {
+  const drain = () => {
     try {
-      drainInbox(room, HOST, (message) => {
-        const child = [...runningSubagents.values()].find((c) => c.name === message.from);
-        if (message.ping && child) child.awaitingReply = true;
+      drainInbox(room, HOST, (messages) => {
+        for (const message of messages) {
+          const child = [...runningSubagents.values()].find((c) => c.name === message.from);
+          if (message.ping && child) child.awaitingReply = true;
+        }
         pi.sendMessage(
           {
-            customType: message.ping ? "subagent_ping" : "room_message",
-            content: formatRoomMessage(message),
+            customType: "room_message",
+            content: messages.map(formatRoomMessage).join("\n\n---\n\n"),
             display: true,
-            details: { ...message, name: message.from, message: message.body, agent: child?.agent, id: child?.id, sessionFile: child?.sessionFile },
+            details: { inboxIds: messages.map((m) => m.inboxId), messages },
           },
           { triggerTurn: true, deliverAs: "steer" },
         );
       });
     } catch {}
-  }, 1000);
+  };
+  hostInboxDrain = drain;
+  g[HOST_INBOX_INTERVAL_KEY] = setInterval(drain, 1000);
   g[HOST_INBOX_INTERVAL_KEY].unref?.();
 }
 
@@ -1109,9 +1149,10 @@ function registerRoomTool(pi: ExtensionAPI): void {
   // Each process publishes activity for both addresses: its host and its parent-room membership.
   const tools = new Map<string, { name: string; startedAt: number }>();
   let busy = false;
+  let waiting = false;
   const publish = () => {
     const scopes = roomScopes();
-    const activity = { busy, tools: [...tools.values()] };
+    const activity = { busy, waiting, tools: [...tools.values()] };
     try { if (scopes.own) publishRoomActivity(scopes.own, HOST, activity); } catch {}
     try { if (scopes.up) publishRoomActivity(scopes.up, scopes.self, activity); } catch {}
   };
@@ -1120,9 +1161,20 @@ function registerRoomTool(pi: ExtensionAPI): void {
     if (scopes.own) acknowledgePersistedInbox(scopes.own, HOST, () => ctx.sessionManager.getEntries());
     if (scopes.up) acknowledgePersistedInbox(scopes.up, scopes.self, () => ctx.sessionManager.getEntries());
   };
-  pi.on("session_start", (_event, ctx) => { acknowledge(ctx); busy = !ctx.isIdle(); tools.clear(); publish(); });
+  pi.on("session_start", (_event, ctx) => {
+    acknowledge(ctx);
+    const scopes = roomScopes();
+    if (scopes.own) releaseInbox(scopes.own, HOST);
+    if (scopes.up) releaseInbox(scopes.up, scopes.self);
+    waiting = scopes.up ? isRoomWaiting(scopes.up, scopes.self) : false;
+    hostInboxDrain?.();
+    busy = !ctx.isIdle(); tools.clear(); publish();
+  });
+  // Polling alone misses fast tools; queue steering before the next provider request.
+  pi.on("tool_execution_end", () => hostInboxDrain?.());
+  pi.on("turn_end", () => hostInboxDrain?.());
   pi.on("before_provider_request", (_event, ctx) => acknowledge(ctx));
-  pi.on("before_agent_start", () => { busy = true; publish(); });
+  pi.on("before_agent_start", () => { busy = true; waiting = false; publish(); });
   pi.on("agent_settled", (_event, ctx) => {
     acknowledge(ctx);
     busy = false;
@@ -1144,10 +1196,10 @@ function registerRoomTool(pi: ExtensionAPI): void {
     description: ROOM_TOOL_DESCRIPTION,
     promptSnippet: `room: message your parent ("${HOST}"), sibling agents, or your subagents; "members" lists them`,
     parameters: Type.Object({
-      action: Type.Unsafe<"members" | "send">({
+      action: Type.Unsafe<"members" | "send" | "wait">({
         type: "string",
-        enum: ["members", "send"],
-        description: "members lists who you can reach; send queues a message",
+        enum: ["members", "send", "wait"],
+        description: "members lists who you can reach; send queues a message; wait suppresses idle nags until your next turn",
       }),
       to: Type.Optional(
         Type.String({ description: `send: required; exact agent name from members, "${HOST}", or "all"` }),
@@ -1157,6 +1209,10 @@ function registerRoomTool(pi: ExtensionAPI): void {
     async execute(_toolCallId, params) {
       const scopes = roomScopes();
       if (params.action === "members") return reply(formatRoster(scopes), { to: [] as string[] });
+      if (params.action === "wait") {
+        waiting = true; publish();
+        return reply("Marked deliberately waiting until your next turn. This does not keep a non-interactive child alive; use caller_ping when blocked on your parent.", { waiting: true });
+      }
       if (!params.to || !params.message) throw new Error("send requires `to` and `message`.");
       const targets = sendRoom(scopes, params.to, params.message);
       // A message to a child answers its caller_ping.
@@ -1177,8 +1233,9 @@ function registerRoomTool(pi: ExtensionAPI): void {
   });
 
   pi.registerMessageRenderer("room_message", (message, _options, theme) => {
-    const d = message.details as { from?: string; body?: string; broadcast?: boolean } | undefined;
+    const d = message.details as { from?: string; body?: string; broadcast?: boolean; messages?: import("./room.ts").RoomMessage[] } | undefined;
     if (!d) return undefined;
+    if (d.messages) return new Text(d.messages.map(formatRoomMessage).join("\n\n---\n\n"), 0, 0);
     const head = `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", theme.bold(d.from ?? "?"))}${theme.fg("dim", d.broadcast ? " → all" : "")}`;
     const box = new Box(1, 1, (text: string) => theme.bg("customMessageBg", text));
     box.addChild(new Text(`${head}\n${d.body ?? ""}`, 0, 0));
@@ -1192,6 +1249,8 @@ export default function tmuxSubagentsExtension(pi: ExtensionAPI) {
   pi.on("session_start", (event, ctx) => {
     latestCtx = ctx;
     hostRoom = roomDir(ctx.sessionManager.getSessionId());
+    acknowledgePersistedInbox(hostRoom, HOST, () => ctx.sessionManager.getEntries());
+    releaseInbox(hostRoom, HOST);
     if (!process.env.PI_SUBAGENT_SESSION && event.reason !== "reload") {
       try {
         pruneRooms();
@@ -1222,6 +1281,7 @@ export default function tmuxSubagentsExtension(pi: ExtensionAPI) {
     (globalThis as any)[STATUS_INTERVAL_KEY] = null;
     ((globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined)?.abort();
     clearInterval((globalThis as any)[HOST_INBOX_INTERVAL_KEY]);
+    hostInboxDrain = undefined;
     for (const child of runningSubagents.values()) {
       child.stopRequested = true;
       child.abortController?.abort();
@@ -1354,7 +1414,12 @@ export default function tmuxSubagentsExtension(pi: ExtensionAPI) {
       let running: RunningSubagent;
       if (action === "resume") {
         if (!params.sessionPath) return reply("Missing sessionPath for resume.", { error: "missing sessionPath" }, true);
-        params.sessionPath = resolve(ctx.cwd, params.sessionPath);
+        const requestedPath = resolve(ctx.cwd, params.sessionPath);
+        params.sessionPath = resolveSessionFile(requestedPath, join(agentConfigDir(), "sessions"));
+        if (params.sessionPath !== requestedPath && !readLaunchSpec(params.sessionPath)) {
+          const legacySpec = readLaunchSpec(requestedPath);
+          if (legacySpec) writeLaunchSpec(params.sessionPath, legacySpec);
+        }
         if (!existsSync(params.sessionPath)) {
           return reply(`Session file not found: ${params.sessionPath}`, { error: "session not found" }, true);
         }

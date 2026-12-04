@@ -4,7 +4,8 @@
  * sessions) and the exit/status sidecar polling.
  */
 import { execFileSync, execSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { constants } from "node:os";
 import { getNewEntries, lastSessionActivity } from "./session.ts";
 import { liveSessionPid } from "./room.ts";
 import { isPaneAlive } from "@pi-ext/tmux-windows";
@@ -57,7 +58,7 @@ export function interpretExitSidecar(data: any): PollResult {
       typeof data.errorMessage === "string" && data.errorMessage.trim() !== ""
         ? data.errorMessage
         : "Subagent exited with stopReason=error (no errorMessage in sidecar).";
-    return { reason: "error", exitCode: 1, errorMessage };
+    return { reason: "error", exitCode: Number.isInteger(data.exitCode) ? data.exitCode : 1, errorMessage };
   }
   return {
     reason: "done", exitCode: 0,
@@ -73,7 +74,9 @@ function readExitSidecar(sessionFile: string): PollResult | null {
     const exitFile = `${sessionFile}.exit`;
     if (!existsSync(exitFile)) return null;
     const data = JSON.parse(readFileSync(exitFile, "utf8"));
-    return interpretExitSidecar(data); // Retain until next launch; reload/crash must not lose completion.
+    const result = interpretExitSidecar(data);
+    if (data.crash) result.summary = `${result.errorMessage}\n${silentDeath(sessionFile)}`;
+    return result; // Retain until next launch; reload/crash must not lose completion.
   } catch {
     return null;
   }
@@ -102,7 +105,9 @@ export function silentDeath(sessionFile: string): string {
   } catch {} finally { if (fd !== undefined) closeSync(fd); }
   let activity = "Last session entry: unavailable.";
   try { activity = lastSessionActivity(getNewEntries(sessionFile, 0)); } catch {}
-  return `No .exit sidecar. ${activity}\n\nLast stderr lines (up to 30):\n${stderr}`;
+  const code = readStatusSidecar(sessionFile);
+  const signal = Object.entries(constants.signals).find(([, value]) => value === code - 128)?.[0];
+  return `Process exit: ${code < 0 ? "unknown" : code}${signal ? ` (${signal})` : ""}. ${activity}\n\nLast stderr lines (up to 30):\n${stderr}`;
 }
 
 /**
@@ -128,7 +133,11 @@ export async function pollForExit(
       const late = readExitSidecar(options.sessionFile);
       if (late) return late;
       const exitCode = readStatusSidecar(options.sessionFile);
-      return { reason: "closed", exitCode, summary: `Sub-agent ended without an exit sidecar (exit code ${exitCode}${exitCode === -1 ? "; unknown" : ""}).\n${silentDeath(options.sessionFile)}` };
+      const summary = `Sub-agent ended without an exit sidecar (exit code ${exitCode}${exitCode === -1 ? "; unknown" : ""}).\n${silentDeath(options.sessionFile)}`;
+      const signal = Object.entries(constants.signals).find(([, value]) => value === exitCode - 128)?.[0];
+      // Older scripts and externally killed wrappers still get durable diagnostics.
+      try { writeFileSync(`${options.sessionFile}.exit`, JSON.stringify({ type: "error", crash: true, exitCode, signal, errorMessage: summary }), { flag: "wx" }); } catch {}
+      return { reason: "closed", exitCode: exitCode || 1, summary };
     }
 
     options.onTick?.();

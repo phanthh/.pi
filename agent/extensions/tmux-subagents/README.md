@@ -39,7 +39,8 @@ launch script runs pi in the window   → widget above the editor shows live sta
 child finishes                        → result is steered back, triggering a turn
                                         + run usage → parent `pi.appendUsage` (usage.ts)
 script: pi … 2> bounded stderr writer; echo $? > <session>.status
-        [; tmux kill-session (lead)]
+        abnormal exit → .exit (exit code, signal, stderr tail)
+        lead waits for parent watcher to close its session
 watcher (1s): .exit → done/error (provider refusal may resume once on fallback);
               pane + process gone without .exit → exit code + stderr + last work
 ```
@@ -69,14 +70,21 @@ Ending:
   an error, not a launch acknowledgement. No model request is made. A local child
   agent directory uses its own auth/models storage. This cannot detect remotely
   revoked credentials or prove an unexpired token will be accepted.
-- Child stderr is retained as `<session>.stderr` (last 64 KiB). A process/pane
-  disappearing without `.exit` reports its exit code (`-1` = unknown), up to 30
-  stderr lines, and last persisted work (pending tool call or assistant snippet).
-  Crash-truncated JSONL entries do not prevent diagnostic extraction.
+- Child stderr is retained as `<session>.stderr` (last 64 KiB). Abnormal process
+  exits write `.exit` with exit code, signal (for example `139` → `SIGSEGV`) and
+  stderr tail; the watcher also persists diagnostics for older/killed wrappers.
+  Missing status remains `-1` = unknown. Reports include up to 30 stderr lines
+  and last persisted work. Crash-truncated JSONL entries remain readable.
+  Failed children with live owned tmux runs report each run's pane, name and
+  command; their surface/session stays alive for manual recovery. Ownership is
+  **not** transferred automatically after a crash.
 - `interactive: true` children never auto-exit. They end via `subagent_done`,
   the spawner's `stop`, or the user quitting pi in that window/session. If one
   sits `waiting` ≥ 2 min with nothing pending and no unanswered ping, the
-  spawner gets one note per idle episode.
+  spawner gets one note per idle episode. Before deliberately waiting on a
+  barrier, use `room({ action: "wait" })` to suppress idle notes until the next
+  agent turn. This does not change non-interactive auto-exit; use `caller_ping`
+  when blocked on a parent decision.
 
 Cascade on the spawner's `session_shutdown` (found by tags, so children
 orphaned by an earlier `/reload` are included):
@@ -119,18 +127,32 @@ a live relay:
   (its children). `all` = everyone reachable. A name that is both a child and a
   sibling is refused as ambiguous. Inboxes are polled every 1s and steered in
   (`room_message`, triggers a turn). No blocking wait: replies just arrive.
-  `send` reports `delivered` for idle recipients, otherwise `queued: <name> busy
-  in <tool> for <duration>` (or agent-turn/activity-unknown detail). Tools are never
-  interrupted. `members` includes unread count and oldest-unread age for every
+  `send` reports queued status (not a consumption acknowledgement), including
+  the recipient's current tool/duration when busy. Tools are never interrupted.
+  Inboxes also drain at tool-completion and turn boundaries, using Pi's native
+  `deliverAs: "steer"` before the next model request. Each drain batches its mail
+  into one steer so one-at-a-time steering cannot strand decisions behind a
+  backlog. Every injected message carries sender, recipient, UTC sent timestamp,
+  sender-process sequence and durable inbox id. `members` includes unread count and oldest-unread age for every
   member, including the parent. Queued steering stays unread on disk until its
   custom message is persisted in the session. Reconciliation runs before provider
   requests, on settle, and on startup; each process queues a given inbox file once.
-  On settle, unread mail discarded by clearing pi's steering queue is eligible
-  for delivery again. A crash before persistence can replay a message.
+  On settle/startup/reload, unread mail discarded from Pi's steering queue is
+  eligible for delivery again. A crash before persistence can replay a message.
+  `subagent_done` refuses while durable unread mail remains (including already
+  queued custom steering). If a recipient still exits with unread mail, the
+  sender receives an explicit `NOT DELIVERED` receipt identifying the original
+  message. A host ending its own session cannot guarantee delivery of receipts
+  back into that same ended host; unread notices remain on disk.
 - Host's `parent` inbox steers into the host. `caller_ping` is a flagged room
   message to `parent` (`subagent_ping` steer); the host answers with
   `room({ action: "send", to: <child name>, message })`.
 - Names are addresses: launch/resume refuse a name a running child already has.
+  Finishing an old watch cannot overwrite a newer same-name member. New mail
+  pins the recipient run id; a replacement does not consume its predecessor's
+  decisions, and old shutdown cleanup cannot delete replacement-run mail.
+  Legacy mail without a run id remains readable. A child may
+  address its own child even when both share its display name.
 - `status` also lists the last 10 finished members with their results.
 - Host restart/adoption: live `running` members are re-watched; known `.exit`
   completions still deliver. Members with no live pane/process and no `.exit`
@@ -138,7 +160,12 @@ a live relay:
   resume commands, and `tmux_subagent` resume hints; later restarts do not repeat
   already-lost members.
 - `resume` refuses a session some live process has open (`--session <path>`
-  in `/proc/*/cmdline`).
+  in `/proc/*/cmdline`). A dead child awaiting its final watcher tick is finalized
+  before resume, rather than rejected as still tracked.
+- Children record the real session file in `.session-path`; results/usage/roster
+  use it. Missing legacy paths are recovered by unique session UUID suffix under
+  session directories. Ambiguous matches remain errors. Launch specs are retained
+  beside recovered files so follow-up resume preserves role/policy.
 - Rooms untouched for 7 days are pruned when a host starts.
 
 ## Actions
@@ -217,9 +244,17 @@ Policy (`policy.ts`), at any depth:
 
 - Denies accumulate: child denies = role denies ∪ launcher's `PI_DENY_TOOLS`.
 - Each launch writes `<session>.launch.json` (v2: agent, model, fallbackModel,
-  fallbackUsed/fallbackFrom, prompt, tools, denies, spawns, lead, interactive, cwd).
+  fallbackUsed/fallbackFrom, modelAccessRetryUsed, prompt, tools, denies, spawns,
+  lead, interactive, cwd).
   Resume rebuilds from it and merges the resumer's denies; sessions without a
   v2 file are refused.
+
+### Temporary model-access retry
+
+Provider error `Unable to verify model access right now. Please retry.` resumes
+that same session/model once, independently of refusal fallback. The retry budget
+is persisted in the launch spec before retry and survives reload/manual resume.
+A second failure is reported normally. Other auth/access errors do not match.
 
 ### Provider refusal fallback
 

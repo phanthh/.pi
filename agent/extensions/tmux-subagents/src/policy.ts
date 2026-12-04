@@ -45,6 +45,8 @@ export interface LaunchSpec {
   fallbackModel?: string;
   /** Durable one-switch budget, preserved across manual resume and host restart. */
   fallbackUsed?: boolean;
+  /** Independent one-retry budget for temporary provider model-access verification. */
+  modelAccessRetryUsed?: boolean;
   fallbackFrom?: string;
   systemPrompt?: { mode: "append" | "replace"; text: string };
   /** Final `--tools` value, control tools included. */

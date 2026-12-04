@@ -1,5 +1,30 @@
 /** Child session result extraction. */
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+
+/** Recover legacy reports written under the launcher's cwd instead of the child's. */
+export function resolveSessionFile(requested: string, sessionsRoot: string): string {
+  try {
+    const actual = readFileSync(`${requested}.session-path`, "utf8").trim();
+    if (actual && existsSync(actual)) return actual;
+  } catch {}
+  if (existsSync(requested)) return requested;
+  const filename = basename(requested);
+  const suffix = filename.includes("_") ? filename.slice(filename.indexOf("_")) : filename;
+  if (!suffix.endsWith(".jsonl")) return requested;
+  const matches = new Set<string>();
+  for (const root of new Set([sessionsRoot, dirname(dirname(requested))])) {
+    try {
+      for (const dir of readdirSync(root, { withFileTypes: true })) {
+        if (!dir.isDirectory() || dir.name === "artifacts") continue;
+        for (const file of readdirSync(join(root, dir.name))) {
+          if (file.endsWith(suffix)) matches.add(join(root, dir.name, file));
+        }
+      }
+    } catch {}
+  }
+  return matches.size === 1 ? [...matches][0] : requested;
+}
 
 export interface SessionEntry {
   type: string;
