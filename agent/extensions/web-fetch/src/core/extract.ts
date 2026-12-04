@@ -33,7 +33,10 @@ import {
   stripExtractorComments,
   truncateContent,
 } from "./format";
-import { getLatestChromeProfile as getLatestChromeProfileFrom } from "./profiles";
+import {
+  getLatestChromeProfile as getLatestChromeProfileFrom,
+  getLatestProfile,
+} from "./profiles";
 import type {
   FetchDependencies,
   FetchError,
@@ -43,6 +46,7 @@ import type {
   FetchProgressUpdate,
   FetchResponseLike,
   FetchResult,
+  FingerprintOs,
   OutputFormat,
 } from "./types";
 
@@ -343,9 +347,15 @@ async function streamResponseToFile(
   }
 }
 
+// Any textual non-HTML body (text/typescript, text/javascript, application/xml, ...)
+// is returned as-is; only HTML goes through Defuddle extraction.
 function isPlainTextContentType(contentType: string): boolean {
   const normalized = normalizeContentType(contentType);
-  return normalized === "text/plain" || normalized === "text/markdown";
+  return (
+    isTextualContentType(normalized) &&
+    normalized !== "text/html" &&
+    normalized !== "application/xhtml+xml"
+  );
 }
 
 function renderPlainTextContent(body: string, format: OutputFormat): string {
@@ -1715,14 +1725,57 @@ export function createDefuddleFetch(
     opts: FetchOptions,
     hooks: FetchExecutionHooks = {},
   ): Promise<FetchResult | FetchError> {
-    let result = await fetchWithClientRedirects(opts, hooks, 0, 0);
-    for (const delayMs of TRANSIENT_RETRY_DELAYS_MS) {
-      if (!isTransientHttpError(result)) break;
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      result = await fetchWithClientRedirects(opts, hooks, 0, 0);
+    const fetchOnce = async (
+      o: FetchOptions,
+    ): Promise<FetchResult | FetchError> => {
+      let result = await fetchWithClientRedirects(o, hooks, 0, 0);
+      for (const delayMs of TRANSIENT_RETRY_DELAYS_MS) {
+        if (!isTransientHttpError(result)) break;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        result = await fetchWithClientRedirects(o, hooks, 0, 0);
+      }
+      return result;
+    };
+
+    const first = await fetchOnce(opts);
+    if (!isBlockedError(first)) return first;
+
+    // Bot wall (401/403): other TLS fingerprints, then a Wayback snapshot.
+    const tried: string[] = [`${opts.browser ?? DEFAULT_BROWSER}`];
+    for (const [family, os] of BLOCKED_FALLBACK_PROFILES) {
+      const browser = getLatestProfile(family);
+      if (!browser || browser === opts.browser) continue;
+      tried.push(browser);
+      const result = await fetchOnce({ ...opts, browser, os });
+      if (!isBlockedError(result)) return result;
     }
-    return result;
+    if (!opts.proxy && /^https?:\/\//i.test(opts.url)) {
+      tried.push("web.archive.org snapshot");
+      const archived = await fetchOnce({
+        ...opts,
+        url: `https://web.archive.org/web/2id_/${opts.url}`,
+      });
+      if (!isError(archived)) return { ...archived, url: opts.url };
+    }
+    return {
+      ...first,
+      error: `${first.error} (also tried: ${tried.slice(1).join(", ")}; next: agent-browser)`,
+    };
   };
+}
+
+const BLOCKED_FALLBACK_PROFILES: Array<[string, FingerprintOs]> = [
+  ["firefox", "windows"],
+  ["safari", "macos"],
+];
+
+function isBlockedError(
+  result: FetchResult | FetchError,
+): result is FetchError {
+  return (
+    "error" in result &&
+    (result.statusCode === 401 || result.statusCode === 403)
+  );
 }
 
 const TRANSIENT_RETRY_DELAYS_MS = [1_000, 3_000];
