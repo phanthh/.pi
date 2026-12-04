@@ -23,6 +23,9 @@ const DEFAULT_MIN_INTERVAL_MS = 1_500;
 // returns off-domain junk. Google CSE is disabled for general queries (shared
 // quota → 429 under bursts) but stays selectable per request.
 const DEFAULT_SITE_ENGINES = "google cse,duckduckgo web";
+// Retried once when default engines report failures (duckduckgo parsing
+// errors, seznam rate limits). Only on failure: Google CSE quota is shared.
+const DEFAULT_FALLBACK_ENGINES = "google cse";
 // Domains that are aliases of each other for result filtering.
 const DOMAIN_ALIASES: Record<string, string[]> = {
 	"x.com": ["x.com", "twitter.com"],
@@ -45,6 +48,7 @@ interface SearchDetails {
 	answers?: string[];
 	suggestions?: string[];
 	engineFailures?: string[];
+	fallbackEngines?: string;
 }
 
 function readConfig(): Record<string, unknown> {
@@ -80,6 +84,12 @@ function resolveSiteEngines(config: Record<string, unknown>): string {
 	return typeof config.siteEngines === "string" && config.siteEngines
 		? config.siteEngines
 		: DEFAULT_SITE_ENGINES;
+}
+
+function resolveFallbackEngines(config: Record<string, unknown>): string {
+	return typeof config.fallbackEngines === "string"
+		? config.fallbackEngines
+		: DEFAULT_FALLBACK_ENGINES;
 }
 
 function normalizeDomain(value: string): string {
@@ -202,68 +212,112 @@ export default function (pi: ExtensionAPI) {
 				params.engines ||
 				(sites.length > 0 ? resolveSiteEngines(config) : undefined);
 
-			const url = new URL("search", `${baseUrl}/`);
-			url.searchParams.set("q", query);
-			if (engines) url.searchParams.set("engines", engines);
-			url.searchParams.set("format", "json");
-			url.searchParams.set(
-				"pageno",
-				String(Math.max(1, Math.floor(params.page ?? 1))),
-			);
-			if (params.categories)
-				url.searchParams.set("categories", params.categories);
-			if (params.time_range)
-				url.searchParams.set("time_range", params.time_range);
+			const searchOnce = async (engineList: string | undefined) => {
+				const url = new URL("search", `${baseUrl}/`);
+				url.searchParams.set("q", query);
+				if (engineList) url.searchParams.set("engines", engineList);
+				url.searchParams.set("format", "json");
+				url.searchParams.set(
+					"pageno",
+					String(Math.max(1, Math.floor(params.page ?? 1))),
+				);
+				if (params.categories)
+					url.searchParams.set("categories", params.categories);
+				if (params.time_range)
+					url.searchParams.set("time_range", params.time_range);
 
-			await throttle(resolveMinInterval(config), signal);
+				await throttle(resolveMinInterval(config), signal);
 
-			let response: Response;
-			try {
-				response = await fetch(url, {
-					headers: { Accept: "application/json" },
-					signal: AbortSignal.any([
-						AbortSignal.timeout(TIMEOUT_MS),
-						...(signal ? [signal] : []),
-					]),
-				});
-			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
-				if (/fetch failed|ECONNREFUSED/.test(message)) {
+				let response: Response;
+				try {
+					response = await fetch(url, {
+						headers: { Accept: "application/json" },
+						signal: AbortSignal.any([
+							AbortSignal.timeout(TIMEOUT_MS),
+							...(signal ? [signal] : []),
+						]),
+					});
+				} catch (err) {
+					if (signal?.aborted) throw err;
+					const message = err instanceof Error ? err.message : String(err);
+					if (/fetch failed|ECONNREFUSED/.test(message)) {
+						throw new Error(
+							`Search backend down: could not connect to SearXNG at ${baseUrl}. Check docker compose service is running. This is NOT "no results".`,
+						);
+					}
+					if (err instanceof Error && err.name === "TimeoutError") {
+						throw new Error(
+							`Search backend down: SearXNG at ${baseUrl} did not answer within ${TIMEOUT_MS / 1000}s. This is NOT "no results".`,
+						);
+					}
+					throw err;
+				}
+
+				if (!response.ok) {
 					throw new Error(
-						`Could not connect to SearXNG at ${baseUrl}. Check docker compose service is running.`,
+						`Search backend error: SearXNG HTTP ${response.status} ${response.statusText}. This is NOT "no results".`,
 					);
 				}
-				throw err;
-			}
 
-			if (!response.ok) {
-				throw new Error(
-					`SearXNG search failed: HTTP ${response.status} ${response.statusText}`,
-				);
-			}
+				const data = (await response.json()) as {
+					results?: unknown;
+					answers?: unknown;
+					suggestions?: unknown;
+					unresponsive_engines?: unknown;
+				} | null;
+				if (!data || !Array.isArray(data.results)) {
+					throw new Error(
+						"Invalid SearXNG response: expected a results array.",
+					);
+				}
+				const failures = Array.isArray(data.unresponsive_engines)
+					? data.unresponsive_engines.flatMap((entry: unknown) =>
+							Array.isArray(entry) &&
+							typeof entry[0] === "string" &&
+							typeof entry[1] === "string"
+								? [`${entry[0]}: ${entry[1]}`]
+								: [],
+						)
+					: [];
+				return { data, results: data.results as unknown[], failures };
+			};
 
-			const data = (await response.json()) as {
-				results?: unknown;
-				answers?: unknown;
-				suggestions?: unknown;
-				unresponsive_engines?: unknown;
-			} | null;
-			if (!data || !Array.isArray(data.results)) {
-				throw new Error("Invalid SearXNG response: expected a results array.");
-			}
-			const engineFailures = Array.isArray(data.unresponsive_engines)
-				? data.unresponsive_engines.flatMap((entry: unknown) =>
-						Array.isArray(entry) &&
-						typeof entry[0] === "string" &&
-						typeof entry[1] === "string"
-							? [`${entry[0]}: ${entry[1]}`]
-							: [],
+			let fallbackUsed: string | undefined;
+			const primary = await searchOnce(engines);
+			const data = primary.data;
+			let rawResults = [...primary.results];
+			const engineFailures = [...primary.failures];
+			// Default engines failed (e.g. duckduckgo parsing error) → one retry
+			// on fallback engines. Not on explicit `engines`: caller chose them.
+			const fallback = resolveFallbackEngines(config);
+			if (
+				!params.engines &&
+				fallback &&
+				!(engines ?? "").includes(fallback) &&
+				engineFailures.length > 0
+			) {
+				try {
+					const extra = await searchOnce(fallback);
+					// Interleave so good fallback hits are not cut by max_results.
+					rawResults = Array.from(
+						{ length: Math.max(rawResults.length, extra.results.length) },
+						(_, i) => [rawResults[i], extra.results[i]],
 					)
-				: [];
+						.flat()
+						.filter((item) => item !== undefined);
+					engineFailures.push(...extra.failures);
+					fallbackUsed = fallback;
+				} catch (err) {
+					if (signal?.aborted) throw err;
+					engineFailures.push(
+						`fallback ${fallback}: ${err instanceof Error ? err.message : String(err)}`,
+					);
+				}
+			}
 
 			const seen = new Set<string>();
 			const results: SearchResult[] = [];
-			for (const item of data.results) {
+			for (const item of rawResults) {
 				if (!item || typeof item !== "object") continue;
 				const r = item as Record<string, unknown>;
 				if (typeof r.url !== "string" || seen.has(r.url)) continue;
@@ -287,6 +341,7 @@ export default function (pi: ExtensionAPI) {
 				answers: asStrings(data.answers),
 				suggestions: asStrings(data.suggestions),
 				engineFailures,
+				fallbackEngines: fallbackUsed,
 			};
 
 			const lines: string[] = [];
@@ -317,6 +372,9 @@ export default function (pi: ExtensionAPI) {
 
 			if (engineFailures.length) {
 				lines.push("", `Engine failures: ${engineFailures.join("; ")}`);
+			}
+			if (fallbackUsed) {
+				lines.push(`Fallback engines queried after failures: ${fallbackUsed}`);
 			}
 
 			return {
