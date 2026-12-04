@@ -4,7 +4,7 @@ description: Critical code reviewer; evidence-backed findings, writes only hando
 model: openai-codex/gpt-6.1-sol
 fallbackModel: anthropic/claude-opus-5-5
 thinking: high
-tools: read, bash, write, lsp, codemode, tmux_subagent, tmux, room
+tools: read, bash, write, lsp, codemode, tmux_subagent, tmux, room, recall
 system-prompt: replace
 spawning: true
 spawns: scout, researcher
