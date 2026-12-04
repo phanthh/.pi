@@ -19,6 +19,8 @@ CLI (`agent-browser ...`) drives the same daemon; use it for one-offs or flags w
 - Keep the loop inside one script: open → snapshot → act on `@eN` refs → re-snapshot after page changes. Refs die on navigation.
 - Snapshots get big (GitHub repo page ≈ 800 lines even with `interactive: true`). Narrow with `selector`, `compact`, `depth`, `delta`; filter text in-script; return only what's needed.
 - Results are MCP `CallToolResult`: text in `res.content.find(c => c.type === "text").text`, check `res.isError`, full data in `res.structuredContent`.
+- Headless only. Never pass `headed: true`: this host has no display and headed mode is not supported.
+- `frame_switch` affects `eval`, not `wait_for_function` (main frame only). To wait inside an iframe, poll with `eval` in a loop.
 - Close the session (`agent_browser_close`) when done.
 
 ## Example
