@@ -78,24 +78,22 @@
         - It's on YOU if your subagents fucked something up. So be critical of you subagents.
 - If appropriate, prefer to use git worktrees for isolated tasks:
     - Use alongside subagents whenever appropriate
-    - Always put your worktrees in `/var/tmp`. Never `/tmp`: it is a 32G RAM tmpfs; venvs + node_modules fill it.
+    - Always put your worktrees in `/var/tmp`. Never `/tmp`.
     - Automatically clean up worktrees (via `git worktree remove`) whenever appropriate
     - Don't use worktrees that are not managed/created by you.
 - Shared clones/worktrees (parallel agents share one `.git`):
-    - No `git stash` (stash is repo-wide). No `git config` writes (they land in the shared `.git/config`); use `git -c key=val` per command.
-    - Fetch only refs you need (`git fetch origin main`); concurrent broad fetches race on ref locks.
+    - No `git stash`. No `git config` writes.
+    - Fetch only refs you need (`git fetch origin main`); Note: concurrent broad fetches race on ref locks.
     - Briefs to subagents pin exact SHAs, not moving refs like `origin/main`.
     - Per-agent scratch dir: `/tmp/<agent-or-task-name>/`. Never reuse generic shared names.
 - Shell hygiene:
     - `cmd | tail` hides cmd's exit code → `set -o pipefail` or check `${PIPESTATUS[0]}`. Test wrappers must propagate the real exit code.
     - Non-interactive git: `GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true` for rebase/commit; else bash hangs on the editor.
-    - Never print `.env`/credential files; mask values (`sed 's/=.*/=***/'`).
-    - GitHub REST quota (5000/h) is shared by all agents: `gh run watch --interval 30`, never the 3s default.
 - Split work into digestible, lazer-focused scope. Small + iterative > big-bang.
     - Each PR: one concern, easy to review, independently mergeable.
     - Gate each PR properly (feature flags, guards, backward-compatible steps) so merging alone never breaks anything.
     - Target ~500-1000 changed lines per PR, but can be larger if the PR needs to be review findings-free. Bigger → split and stack via `gh-stack`.
     - No drastic, sweeping changes in one PR.
-- Busy merge queue → merge stacks as a batch train: 2–3 PRs per batch, `gh stack merge <batch-top>`. One failing PR then ejects only its small batch, not the whole stack.
+- Busy merge queue → merge stacks as a batch train: 2–3 PRs per batch, `gh stack merge <batch-top>`.
     - Stacked entries above the bottom PR may show `UNMERGEABLE` while queued; that is transient, not a conflict.
-    - Queued branches are push-protected: dequeue before force-push (only the stack's bottom PR can be dequeued, and that removes the PRs above it).
+    - Queued branches are push-protected: dequeue before force-push.

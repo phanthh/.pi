@@ -1235,10 +1235,17 @@ function registerRoomTool(pi: ExtensionAPI): void {
   pi.registerMessageRenderer("room_message", (message, _options, theme) => {
     const d = message.details as { from?: string; body?: string; broadcast?: boolean; messages?: import("./room.ts").RoomMessage[] } | undefined;
     if (!d) return undefined;
-    if (d.messages) return new Text(d.messages.map(formatRoomMessage).join("\n\n---\n\n"), 0, 0);
-    const head = `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", theme.bold(d.from ?? "?"))}${theme.fg("dim", d.broadcast ? " → all" : "")}`;
+    // `content` carries the agent-facing envelope (ids, reply hint); the user sees sender + body only.
+    const messages = d.messages ?? [{ from: d.from ?? "?", to: "", body: d.body ?? "", ts: 0, broadcast: d.broadcast }];
     const box = new Box(1, 1, (text: string) => theme.bg("customMessageBg", text));
-    box.addChild(new Text(`${head}\n${d.body ?? ""}`, 0, 0));
+    const cards = messages.map((m) => {
+      const target = m.broadcast ? " → all" : m.to && m.to !== HOST ? ` → ${m.to}` : "";
+      const time = m.ts ? ` ${new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+      const icon = m.ping ? theme.fg("warning", "?") : theme.fg("accent", "✉");
+      const tag = m.ping ? theme.fg("warning", " needs help") : "";
+      return `${icon} ${theme.fg("toolTitle", theme.bold(m.from))}${theme.fg("dim", target)}${tag}${theme.fg("dim", time)}\n${m.body}`;
+    });
+    box.addChild(new Text(cards.join("\n\n"), 0, 0));
     return box;
   });
 }

@@ -5,6 +5,7 @@ import {
 	Key,
 	Text,
 	matchesKey,
+	renderFakeCursor,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
@@ -28,8 +29,8 @@ interface PromptQuestion {
 	required: boolean;
 }
 
-interface QuizQuestion {
-	kind: "quiz";
+interface ChoiceQuestion {
+	kind: "choice";
 	question: string;
 	details?: string;
 	options: AskOption[];
@@ -38,7 +39,16 @@ interface QuizQuestion {
 	explanation: string;
 }
 
-type Question = PromptQuestion | QuizQuestion;
+interface RecallQuestion {
+	kind: "recall";
+	question: string;
+	details?: string;
+	options: AskOption[];
+	multiSelect: false;
+	correctAnswer: string;
+}
+
+type Question = PromptQuestion | ChoiceQuestion | RecallQuestion;
 type AskStatus = "answered" | "queued" | "withdrawn" | "cancelled" | "unavailable";
 type PromptMode = "text" | "single-select" | "multi-select";
 
@@ -54,8 +64,8 @@ interface PromptResponse {
 	other?: string;
 }
 
-interface QuizResponse {
-	kind: "quiz";
+interface ChoiceResponse {
+	kind: "choice";
 	question: string;
 	multiSelect: boolean;
 	selectedValues: string[];
@@ -64,9 +74,19 @@ interface QuizResponse {
 	correct: boolean;
 	explanation: string;
 	dontKnow: boolean;
+	confidence?: number;
+	thinking?: string;
 }
 
-type AskResponse = PromptResponse | QuizResponse;
+interface RecallResponse {
+	kind: "recall";
+	question: string;
+	answer: string;
+	correctAnswer: string;
+	dontKnow: boolean;
+}
+
+type AskResponse = PromptResponse | ChoiceResponse | RecallResponse;
 
 interface AskResultDetails {
 	status: AskStatus;
@@ -100,13 +120,16 @@ interface QuestionState {
 	text: string;
 	other: string;
 	editingOther: boolean;
+	confidence?: number;
+	thinking: string;
+	editingThinking: boolean;
 	/** Deferred only: user left the decision to the agent. */
 	dismissed: boolean;
 }
 
 const CommonOptionProperties = {
 	value: Type.Optional(
-		Type.String({ description: "Machine-readable value. Defaults to label; quiz answer keys refer to this value." }),
+		Type.String({ description: "Machine-readable value. Defaults to label." }),
 	),
 	description: Type.Optional(Type.String({ description: "Optional detail shown below option." })),
 };
@@ -149,12 +172,12 @@ const PromptQuestionSchema = Type.Object({
 	required: Type.Optional(Type.Boolean({ description: "Block batch submission until answered. Defaults to true." })),
 });
 
-const QuizQuestionSchema = Type.Object({
-	kind: Type.Literal("quiz"),
+const ChoiceQuestionSchema = Type.Object({
+	kind: Type.Literal("choice"),
 	...CommonQuestionProperties,
 	options: Type.Array(QuizOptionSchema, {
 		minItems: 2,
-		description: "At least two balanced answer choices. Display order is always shuffled.",
+		description: "At least two answer choices. Display order is always shuffled.",
 	}),
 	multiSelect: Type.Optional(Type.Boolean({ description: "Allow multiple answers." })),
 	correctAnswer: Type.Union([Type.String(), Type.Array(Type.String())], {
@@ -163,18 +186,28 @@ const QuizQuestionSchema = Type.Object({
 	explanation: Type.String({ description: "Required explanation shown only after submission." }),
 });
 
+const RecallQuestionSchema = Type.Object({
+	kind: Type.Literal("recall"),
+	...CommonQuestionProperties,
+	correctAnswer: Type.String({ description: "Full model answer with reasoning, committed before the learner sees the question. Revealed after submission; the agent grades." }),
+}, { additionalProperties: false });
+
+const QuizParams = Type.Object({
+	questions: Type.Array(Type.Union([ChoiceQuestionSchema, RecallQuestionSchema]), { minItems: 1, maxItems: 8 }),
+}, { additionalProperties: false });
+
 const AskParams = Type.Object({
 	questions: Type.Optional(
-		Type.Array(Type.Union([PromptQuestionSchema, QuizQuestionSchema]), {
+		Type.Array(PromptQuestionSchema, {
 			minItems: 1,
 			maxItems: 8,
-			description: "One to eight independent prompt or quiz questions. Omit when using withdraw.",
+			description: "One to eight independent prompt questions. Omit when using withdraw.",
 		}),
 	),
 	blocking: Type.Optional(
 		Type.Boolean({
 			description:
-				"true = pause until the user answers now. Default false = deferred: questions queue, call returns at once, answers arrive later as a message. Quizzes always block.",
+				"true = pause until the user answers now. Default false = deferred: questions queue, call returns at once, answers arrive later as a message.",
 		}),
 	),
 	withdraw: Type.Optional(
@@ -207,13 +240,13 @@ function normalizeOption(
 	if (RECOMMENDED_LABEL.test(value.label)) {
 		return {
 			error:
-				kind === "quiz"
+				kind !== "prompt"
 					? `${location}.label must not recommend an answer`
 					: `${location}.label must not contain "(Recommended)"; set confidence (0-100) instead`,
 		};
 	}
 	if (value.confidence !== undefined) {
-		if (kind === "quiz") return { error: `${location}.confidence is not allowed on quiz options` };
+		if (kind !== "prompt") return { error: `${location}.confidence is not allowed on quiz options` };
 		if (typeof value.confidence !== "number" || !Number.isInteger(value.confidence) || value.confidence < 0 || value.confidence > 100) {
 			return { error: `${location}.confidence must be an integer from 0 to 100` };
 		}
@@ -236,7 +269,7 @@ function normalizeOption(
 }
 
 /** Runtime validation protects custom providers which do not enforce the TypeBox schema. */
-export function normalizeQuestions(raw: unknown): { questions?: Question[]; error?: string } {
+export function normalizeQuestions(raw: unknown, tool: "ask" | "quiz" = "ask"): { questions?: Question[]; error?: string } {
 	if (!Array.isArray(raw) || raw.length < 1 || raw.length > 8) {
 		return { error: "questions must contain between 1 and 8 items" };
 	}
@@ -247,14 +280,25 @@ export function normalizeQuestions(raw: unknown): { questions?: Question[]; erro
 		const item = raw[index];
 		if (!item || typeof item !== "object") return { error: `${location} must be an object` };
 		const value = item as Record<string, unknown>;
-		if (value.kind !== "prompt" && value.kind !== "quiz") {
-			return { error: `${location}.kind must be prompt or quiz` };
+		if (tool === "ask" ? value.kind !== "prompt" : value.kind !== "choice" && value.kind !== "recall") {
+			return { error: `${location}.kind must be ${tool === "ask" ? "prompt" : "choice or recall"}` };
 		}
 		if (typeof value.question !== "string" || !value.question.trim()) {
 			return { error: `${location}.question must be nonempty` };
 		}
 		if (value.details !== undefined && typeof value.details !== "string") {
 			return { error: `${location}.details must be a string` };
+		}
+		if (value.kind === "recall") {
+			if (value.options !== undefined || value.multiSelect !== undefined || value.explanation !== undefined) {
+				return { error: `${location}: recall does not accept options, multiSelect, or explanation` };
+			}
+			if (typeof value.correctAnswer !== "string" || !value.correctAnswer.trim()) {
+				return { error: `${location}.correctAnswer must be a nonempty model answer with reasoning` };
+			}
+			questions.push({ kind: "recall", question: value.question.trim(), details: value.details as string | undefined,
+				options: [], multiSelect: false, correctAnswer: value.correctAnswer.trim() });
+			continue;
 		}
 		if (value.options !== undefined && !Array.isArray(value.options)) {
 			return { error: `${location}.options must be an array` };
@@ -271,7 +315,7 @@ export function normalizeQuestions(raw: unknown): { questions?: Question[]; erro
 			const normalized = normalizeOption(
 				(value.options as unknown[])[optionIndex],
 				`${location}.options[${optionIndex}]`,
-				value.kind,
+				value.kind === "prompt" ? "prompt" : "choice",
 			);
 			if (normalized.error) return { error: normalized.error };
 			options.push(normalized.option!);
@@ -319,7 +363,7 @@ export function normalizeQuestions(raw: unknown): { questions?: Question[]; erro
 			return { error: `${location}.correctAnswer value ${JSON.stringify(unknownAnswer)} does not match an option value` };
 		}
 		questions.push({
-			kind: "quiz",
+			kind: "choice",
 			...common,
 			options: shuffled(options),
 			correctValues,
@@ -332,6 +376,8 @@ export function normalizeQuestions(raw: unknown): { questions?: Question[]; erro
 export function exactSetEqual(left: string[], right: string[]): boolean {
 	return left.length === right.length && new Set(left).size === left.length && left.every((value) => right.includes(value));
 }
+
+const CONFIDENCE_STOPS = [0, 30, 50, 70, 90, 100];
 
 function createEditorTheme(theme: any): EditorTheme {
 	return {
@@ -353,6 +399,63 @@ function confidenceBadge(theme: any, confidence: number): string {
 	return theme.fg(color, `${"▰".repeat(filled)}${"▱".repeat(5 - filled)} ${confidence}`);
 }
 
+/** Zero-width marker that pi-tui's Editor puts before its (fake) cursor cell; locates the cursor line. */
+const FAKE_CURSOR_START = renderFakeCursor("\u0000").split("\u0000")[0];
+
+/** Max share of terminal rows a question dialog may take, so the transcript above (the agent's text) stays visible. */
+const MODAL_MAX_SHARE = 0.6;
+const MODAL_MIN_ROWS = 12;
+
+/**
+ * Fit `lines` into `maxHeight`: header (`[0, headerEnd)`) and footer (`[footerStart, end)`) stay fixed; the body
+ * scrolls, with one indicator row above and below. `focus` (absolute line range) is scrolled into view.
+ */
+export function windowBody(
+	lines: string[],
+	opts: {
+		headerEnd: number;
+		footerStart: number;
+		maxHeight: number;
+		scroll: number;
+		focus?: [number, number];
+		more: (count: number, up: boolean) => string;
+	},
+): { lines: string[]; scroll: number; room: number } {
+	const { headerEnd, footerStart, maxHeight } = opts;
+	const body = lines.slice(headerEnd, footerStart);
+	const room = maxHeight - headerEnd - (lines.length - footerStart) - 2;
+	if (lines.length <= maxHeight) return { lines, scroll: 0, room: Math.max(1, body.length) };
+	// Fixed chrome alone overflows (many tabs / narrow terminal): let it scroll with the body instead.
+	if (room < 1 && headerEnd > 0) return windowBody(lines, { ...opts, headerEnd: 0 });
+	if (room < 1 && footerStart < lines.length) return windowBody(lines, { ...opts, footerStart: lines.length });
+	let scroll = opts.scroll;
+	if (opts.focus) {
+		const from = opts.focus[0] - headerEnd;
+		const to = opts.focus[1] - headerEnd;
+		const bottom = body.length - room;
+		// Focus within the last screenful (usually the options) → show that whole screenful.
+		if (from >= bottom) scroll = bottom;
+		else {
+			// Prefer showing the focused range's end (editor cursor); keep its start visible when it fits.
+			if (to > scroll + room) scroll = to - room;
+			if (from < scroll) scroll = to - from > room ? to - room : from;
+		}
+	}
+	scroll = Math.max(0, Math.min(scroll, body.length - room));
+	const below = body.length - scroll - room;
+	return {
+		lines: [
+			...lines.slice(0, headerEnd),
+			scroll > 0 ? opts.more(scroll, true) : "",
+			...body.slice(scroll, scroll + room),
+			below > 0 ? opts.more(below, false) : "",
+			...lines.slice(footerStart),
+		],
+		scroll,
+		room,
+	};
+}
+
 function addWrapped(lines: string[], text: string, width: number, indent = ""): void {
 	const contentWidth = Math.max(1, width - visibleWidth(indent));
 	for (const line of wrapTextWithAnsi(text, contentWidth)) {
@@ -366,7 +469,8 @@ function promptMode(question: PromptQuestion): PromptMode {
 }
 
 function isAnswered(question: Question, state: QuestionState): boolean {
-	if (question.kind === "quiz") return state.dontKnow || state.selected.size > 0;
+	if (question.kind === "choice") return state.dontKnow || state.selected.size > 0;
+	if (question.kind === "recall") return state.dontKnow || state.text.trim().length > 0;
 	// Deferred free text is typed via the "Answer" row, which stores into `other`.
 	if (question.options.length === 0) return state.text.trim().length > 0 || state.other.trim().length > 0;
 	return state.selected.size > 0 || state.other.trim().length > 0;
@@ -378,20 +482,24 @@ function isResolved(question: Question, state: QuestionState): boolean {
 
 function canSubmit(questions: Question[], states: QuestionState[]): boolean {
 	return questions.every((question, index) =>
-		question.kind === "quiz" || question.required ? isAnswered(question, states[index]) : true,
+		question.kind !== "prompt" || question.required ? isAnswered(question, states[index]) : true,
 	);
 }
 
 function responseFor(question: Question, state: QuestionState): AskResponse {
+	if (question.kind === "recall") return {
+		kind: "recall", question: question.question, answer: state.dontKnow ? "" : state.text.trim(),
+		correctAnswer: question.correctAnswer, dontKnow: state.dontKnow,
+	};
 	const selectedOptions = [...state.selected]
 		.sort((a, b) => a - b)
 		.map((index) => question.options[index])
 		.filter((option): option is AskOption => option !== undefined);
 	const selectedValues = selectedOptions.map((option) => option.value);
 	const selectedLabels = selectedOptions.map((option) => option.label);
-	if (question.kind === "quiz") {
+	if (question.kind === "choice") {
 		return {
-			kind: "quiz",
+			kind: "choice",
 			question: question.question,
 			multiSelect: question.multiSelect,
 			selectedValues,
@@ -400,6 +508,8 @@ function responseFor(question: Question, state: QuestionState): AskResponse {
 			correct: !state.dontKnow && exactSetEqual(selectedValues, question.correctValues),
 			explanation: question.explanation,
 			dontKnow: state.dontKnow,
+			...(!state.dontKnow ? { confidence: state.confidence ?? 50 } : {}),
+			...(state.thinking.trim() ? { thinking: state.thinking.trim() } : {}),
 		};
 	}
 	return {
@@ -438,14 +548,19 @@ function oneLine(text: string, max = 160): string {
 	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-function resultText(responses: AskResponse[], score: { correct: number; total: number }): string {
+function resultText(responses: AskResponse[], score?: { correct: number; total: number }): string {
 	const lines = responses.map((response, index) => {
 		const prefix = `Q${index + 1}: ${response.question}`;
 		if (response.kind === "prompt") return `${prefix}\n${promptAnswerText(response)}`;
+		if (response.kind === "recall") {
+			return `${prefix}\nLearner answer: ${response.dontKnow ? "I don't know" : response.answer}\nCommitted answer: ${response.correctAnswer}\nNot auto-graded. Grade against the committed answer in your next message.`;
+		}
 		const selected = response.dontKnow ? "I don't know" : response.selectedValues.join(", ");
-		return `${prefix}\nSelected values: ${selected}\nCorrect values: ${response.correctValues.join(", ")}\nCorrect: ${response.correct ? "yes" : "no"}\nExplanation: ${response.explanation}`;
+		return `${prefix}\nSelected values: ${selected}\nCorrect values: ${response.correctValues.join(", ")}\nCorrect: ${response.correct ? "yes" : "no"}\nExplanation: ${response.explanation}` +
+			(response.confidence === undefined ? "" : `\nConfidence: ${response.confidence}`) +
+			(response.thinking ? `\nThinking: ${response.thinking}` : "");
 	});
-	if (score.total > 0) lines.push(`Quiz score: ${score.correct}/${score.total}`);
+	if (score) lines.push(`Quiz score: ${score.correct}/${score.total}`);
 	return lines.join("\n\n");
 }
 
@@ -492,14 +607,24 @@ export async function showQuestions(
 		let currentTab = 0;
 		let cachedLines: string[] | undefined;
 		let cachedWidth = -1;
+		let cachedRows = -1;
 		let submitWarning = false;
-		const states: QuestionState[] = questions.map(() => ({
+		// Body scroll for dialogs taller than MODAL_MAX_SHARE of the terminal (keeps the transcript visible).
+		let bodyScroll = 0;
+		let bodyRoom = 1;
+		let lastFocusKey = "";
+		// Any key except Shift+↑/↓ brings the focused row/editor cursor back into view on next render.
+		let followFocus = true;
+		const states: QuestionState[] = questions.map((question) => ({
 			focus: 0,
 			selected: new Set<number>(),
 			dontKnow: false,
 			text: "",
 			other: "",
-			editingOther: false,
+			editingOther: question.kind === "recall",
+			confidence: question.kind === "choice" ? 50 : undefined,
+			thinking: "",
+			editingThinking: false,
 			dismissed: false,
 		}));
 		const editors = questions.map(() => new Editor(tui, createEditorTheme(theme)));
@@ -519,13 +644,25 @@ export async function showQuestions(
 			!deferred && questions[index].kind === "prompt" && questions[index].options.length === 0;
 		const hasDismissRow = (question: Question) => deferred && question.kind === "prompt";
 		const isEditing = (index: number) =>
-			index < questions.length && (isFreeText(index) || states[index].editingOther);
+			index < questions.length && (isFreeText(index) || states[index].editingOther || states[index].editingThinking);
 
 		/** Store editor text into state (Enter or leaving the tab). Returns whether it is non-empty. */
 		function save(index: number, value: string): boolean {
 			const question = questions[index];
 			const state = states[index];
 			const trimmed = value.trim();
+			if (state.editingThinking) {
+				state.thinking = trimmed;
+				state.editingThinking = false;
+				return true;
+			}
+			if (question.kind === "recall") {
+				state.text = trimmed;
+				state.editingOther = false;
+				if (trimmed) state.dontKnow = false;
+				editors[index].setText(trimmed);
+				return Boolean(trimmed);
+			}
 			if (isFreeText(index)) {
 				state.text = trimmed;
 				// Editor clears itself on submit; keep the saved answer visible and editable.
@@ -541,13 +678,14 @@ export async function showQuestions(
 
 		for (let index = 0; index < questions.length; index++) {
 			editors[index].onSubmit = (value) => {
-				if (save(index, value)) advance();
+				const saved = save(index, value);
+				if (questions[index].kind === "prompt" && saved) advance();
 				else refresh();
 			};
 		}
 
 		function moveTab(delta: number) {
-			if (isEditing(currentTab)) save(currentTab, editors[currentTab].getText());
+			if (isEditing(currentTab)) save(currentTab, editors[currentTab].getExpandedText());
 			currentTab = (currentTab + delta + questions.length + 1) % (questions.length + 1);
 			submitWarning = false;
 			refresh();
@@ -558,7 +696,27 @@ export async function showQuestions(
 				finish(null);
 				return;
 			}
-			// While editing, ←/→ move the cursor; only Tab/Shift-Tab switch tabs.
+			if (matchesKey(data, Key.shift("up")) || matchesKey(data, Key.shift("down"))) {
+				const step = Math.max(1, Math.floor(bodyRoom / 2));
+				bodyScroll += matchesKey(data, Key.shift("up")) ? -step : step;
+				followFocus = false;
+				refresh();
+				return;
+			}
+			followFocus = true;
+			const active = questions[currentTab];
+			const activeState = states[currentTab];
+			const confidenceFocused = active?.kind === "choice" && activeState.focus === active.options.length + 1;
+			if (!isEditing(currentTab) && confidenceFocused && (matchesKey(data, Key.left) || matchesKey(data, Key.right))) {
+				if (!activeState.dontKnow) {
+					const index = CONFIDENCE_STOPS.indexOf(activeState.confidence ?? 50);
+					activeState.confidence = CONFIDENCE_STOPS[Math.max(0, Math.min(CONFIDENCE_STOPS.length - 1,
+						index + (matchesKey(data, Key.right) ? 1 : -1)))];
+				}
+				refresh();
+				return;
+			}
+			// While editing, ←/→ move cursor; on confidence they adjust stops. Tab always switches tabs.
 			const arrowsSwitch = !isEditing(currentTab);
 			if (matchesKey(data, Key.tab) || (arrowsSwitch && matchesKey(data, Key.right))) {
 				moveTab(1);
@@ -589,7 +747,8 @@ export async function showQuestions(
 				return;
 			}
 
-			const itemCount = question.options.length + 1 + (hasDismissRow(question) ? 1 : 0);
+			const itemCount = question.kind === "recall" ? 2 : question.options.length +
+				(question.kind === "choice" ? 3 : 1 + (hasDismissRow(question) ? 1 : 0));
 			if (matchesKey(data, Key.up)) {
 				state.focus = Math.max(0, state.focus - 1);
 				refresh();
@@ -601,6 +760,31 @@ export async function showQuestions(
 				return;
 			}
 
+			if (question.kind === "recall") {
+				if (matchesKey(data, Key.enter) || matchesKey(data, Key.space)) {
+					if (state.focus === 0) {
+						state.editingOther = true;
+						editor.setText(state.text);
+					} else {
+						state.dontKnow = true;
+						state.text = "";
+						editor.setText("");
+					}
+					refresh();
+				}
+				return;
+			}
+			if (question.kind === "choice" && state.focus > question.options.length) {
+				if (matchesKey(data, Key.enter)) {
+					if (state.focus === question.options.length + 1) state.focus++;
+					else {
+						state.editingThinking = true;
+						editor.setText(state.thinking);
+					}
+					refresh();
+				}
+				return;
+			}
 			const isExtra = state.focus === question.options.length;
 			const isDismiss = hasDismissRow(question) && state.focus === question.options.length + 1;
 			const toggle = () => {
@@ -611,9 +795,10 @@ export async function showQuestions(
 						state.other = "";
 						editor.setText("");
 					}
-				} else if (question.kind === "quiz" && isExtra) {
+				} else if (question.kind === "choice" && isExtra) {
 					state.selected.clear();
 					state.dontKnow = true;
+					state.confidence = undefined;
 				} else if (question.kind === "prompt" && isExtra) {
 					if (question.multiSelect && state.other) {
 						state.other = "";
@@ -624,11 +809,13 @@ export async function showQuestions(
 						editor.setText(state.other);
 					}
 				} else if (question.multiSelect) {
+					if (question.kind === "choice" && state.dontKnow) state.confidence = 50;
 					state.dontKnow = false;
 					state.dismissed = false;
 					if (state.selected.has(state.focus)) state.selected.delete(state.focus);
 					else state.selected.add(state.focus);
 				} else {
+					if (question.kind === "choice" && state.dontKnow) state.confidence = 50;
 					state.dontKnow = false;
 					state.dismissed = false;
 					state.other = "";
@@ -644,15 +831,29 @@ export async function showQuestions(
 			}
 			if (matchesKey(data, Key.enter)) {
 				toggle();
-				if ((!question.multiSelect || (isDismiss && state.dismissed)) && !state.editingOther) advance();
+				if (question.kind === "choice") {
+					state.focus = question.options.length + (state.dontKnow ? 2 : 1);
+					refresh();
+				} else if ((!question.multiSelect || (isDismiss && state.dismissed)) && !state.editingOther) advance();
 			}
 		}
 
 		function render(width: number): string[] {
 			const renderWidth = Math.max(1, width);
-			if (cachedLines && cachedWidth === renderWidth) return cachedLines;
+			const rows = Math.max(1, tui.terminal?.rows ?? 24);
+			if (cachedLines && cachedWidth === renderWidth && cachedRows === rows) return cachedLines;
 			const lines: string[] = [];
 			const add = (text: string) => lines.push(truncateToWidth(text, renderWidth));
+			// Line range of the focused row/editor; the body window follows it.
+			let focusFrom = -1;
+			let focusTo = -1;
+			const markFocus = (from: number) => {
+				focusFrom = from;
+				focusTo = lines.length;
+				// Inside an editor, follow the cursor line, not the editor's last line.
+				const cursor = lines.slice(from).findIndex((line) => line.includes(FAKE_CURSOR_START));
+				if (cursor >= 0) focusTo = from + cursor + 1;
+			};
 
 			add(theme.fg("accent", "─".repeat(renderWidth)));
 			const tabs = questions.map((question, index) => {
@@ -671,6 +872,7 @@ export async function showQuestions(
 			);
 			addWrapped(lines, tabs.join(" "), renderWidth, " ");
 			lines.push("");
+			const headerEnd = lines.length;
 
 			if (currentTab === questions.length) {
 				addWrapped(lines, theme.fg("accent", theme.bold("Review and submit")), renderWidth, " ");
@@ -679,8 +881,8 @@ export async function showQuestions(
 					const state = states[index];
 					let summary = deferred ? "(stays pending)" : "(unanswered)";
 					if (state.dismissed) summary = "Dismissed — agent decides";
-					else if (question.kind === "prompt" && question.options.length === 0) summary = state.text || state.other || summary;
 					else if (state.dontKnow) summary = "I don't know";
+					else if (question.kind === "recall" || (question.kind === "prompt" && question.options.length === 0)) summary = state.text || state.other || summary;
 					else {
 						const labels = [...state.selected].sort((a, b) => a - b).map((i) => question.options[i]?.label);
 						if (state.other) labels.push(`Other: ${state.other}`);
@@ -702,12 +904,12 @@ export async function showQuestions(
 					const missing = questions
 						.map((question, index) => ({ question, index }))
 						.filter(({ question, index }) =>
-							(question.kind === "quiz" || question.required) && !isAnswered(question, states[index]),
+							(question.kind !== "prompt" || question.required) && !isAnswered(question, states[index]),
 						)
 						.map(({ index }) => `Q${index + 1}`)
 						.join(", ");
 					add(theme.fg("warning", ` Required unanswered: ${missing}`));
-					if (submitWarning) add(theme.fg("warning", " Complete required prompts and all quizzes."));
+					if (submitWarning) add(theme.fg("warning", " Complete all required questions."));
 				}
 			} else {
 				const question = questions[currentTab];
@@ -719,9 +921,23 @@ export async function showQuestions(
 				}
 				lines.push("");
 
-				if (isFreeText(currentTab)) {
+				if (question.kind === "recall") {
+					for (let index = 0; index < 2; index++) {
+						const focused = state.focus === index;
+						const start = lines.length;
+						const label = index === 0 ? `Answer${state.text ? ` — ${state.text}` : ""}` :
+							`${state.dontKnow ? "(●)" : "( )"} I don't know`;
+						addWrapped(lines, theme.fg(focused ? "accent" : "text", label), renderWidth, focused ? "> " : "  ");
+						if (index === 0 && state.editingOther) {
+							for (const line of editors[currentTab].render(Math.max(1, renderWidth - 2))) add(` ${line}`);
+						}
+						if (focused) markFocus(start);
+					}
+				} else if (isFreeText(currentTab)) {
+					const start = lines.length;
 					add(theme.fg("muted", " Your answer:"));
 					for (const line of editors[currentTab].render(Math.max(1, renderWidth - 2))) add(` ${line}`);
+					markFocus(start);
 				} else {
 					question.options.forEach((option, index) => {
 						const focused = state.focus === index;
@@ -730,6 +946,7 @@ export async function showQuestions(
 						const prefix = focused ? theme.fg("accent", "> ") : "  ";
 						const text = `${marker} ${option.label}`;
 						const badge = option.confidence === undefined ? "" : `  ${confidenceBadge(theme, option.confidence)}`;
+						const start = lines.length;
 						addWrapped(
 							lines,
 							(focused ? theme.fg("accent", text) : theme.fg(checked ? "success" : "text", text)) + badge,
@@ -737,6 +954,7 @@ export async function showQuestions(
 							prefix,
 						);
 						if (option.description) addWrapped(lines, theme.fg("muted", option.description), renderWidth, "      ");
+						if (focused) markFocus(start);
 					});
 					const extraFocused = state.focus === question.options.length;
 					const isOther = question.kind === "prompt";
@@ -744,30 +962,54 @@ export async function showQuestions(
 					const marker = question.multiSelect ? (extraChecked ? "[x]" : "[ ]") : extraChecked ? "(●)" : "( )";
 					const otherName = question.options.length === 0 ? "Answer" : "Other";
 					const label = isOther ? `${otherName}${state.other ? ` — ${state.other}` : ""}` : "I don't know";
+					const extraStart = lines.length;
 					addWrapped(
 						lines,
 						extraFocused ? theme.fg("accent", `${marker} ${label}`) : theme.fg(extraChecked ? "success" : "text", `${marker} ${label}`),
 						renderWidth,
 						extraFocused ? theme.fg("accent", "> ") : "  ",
 					);
+					if (extraFocused) markFocus(extraStart);
+					if (question.kind === "choice") {
+						const focused = state.focus === question.options.length + 1;
+						const start = lines.length;
+						const confidence = state.dontKnow ? "disabled — I don't know" :
+							`${CONFIDENCE_STOPS.map((stop) => stop === (state.confidence ?? 50) ? "▰" : "▱").join("")} ${state.confidence ?? 50}`;
+						addWrapped(lines, theme.fg(state.dontKnow ? "dim" : focused ? "accent" : "text", `Confidence: ${confidence}`),
+							renderWidth, focused ? "> " : "  ");
+						if (focused) markFocus(start);
+						const thinkingFocused = state.focus === question.options.length + 2;
+						const thinkingStart = lines.length;
+						addWrapped(lines, theme.fg(thinkingFocused ? "accent" : "text", `Thinking: ${state.thinking || "(optional; Enter to edit)"}`),
+							renderWidth, thinkingFocused ? "> " : "  ");
+						if (state.editingThinking) {
+							for (const line of editors[currentTab].render(Math.max(1, renderWidth - 2))) add(` ${line}`);
+						}
+						if (thinkingFocused) markFocus(thinkingStart);
+					}
 					if (hasDismissRow(question)) {
 						const focused = state.focus === question.options.length + 1;
 						const text = `${question.multiSelect ? (state.dismissed ? "[x]" : "[ ]") : state.dismissed ? "(●)" : "( )"} Dismiss — agent decides`;
+						const dismissStart = lines.length;
 						addWrapped(
 							lines,
 							focused ? theme.fg("accent", text) : theme.fg(state.dismissed ? "warning" : "muted", text),
 							renderWidth,
 							focused ? theme.fg("accent", "> ") : "  ",
 						);
+						if (focused) markFocus(dismissStart);
 					}
 					if (state.editingOther) {
 						lines.push("");
+						const start = lines.length;
 						add(theme.fg("muted", question.options.length === 0 ? " Your answer:" : " Other answer:"));
 						for (const line of editors[currentTab].render(Math.max(1, renderWidth - 2))) add(` ${line}`);
+						markFocus(start);
 					}
 				}
 			}
 
+			const footerStart = lines.length;
 			lines.push("");
 			addWrapped(
 				lines,
@@ -775,15 +1017,33 @@ export async function showQuestions(
 					"dim",
 					(isEditing(currentTab)
 						? "Enter save • Tab/Shift-Tab tabs"
-						: "Tab/Shift-Tab or ←→ tabs • ↑↓ select • Space toggle multi • Enter select/save") +
+						: questions[currentTab]?.kind === "choice"
+							? "Tab/Shift-Tab tabs • ←→ tabs/confidence • ↑↓ select • Space toggle multi • Enter select/save"
+							: "Tab/Shift-Tab or ←→ tabs • ↑↓ select • Space toggle multi • Enter select/save") +
 						(deferred ? " • Esc close (nothing sent)" : " • Esc cancel all"),
 				),
 				renderWidth,
 				" ",
 			);
 			add(theme.fg("accent", "─".repeat(renderWidth)));
-			cachedLines = lines.map((line) => truncateToWidth(line, renderWidth));
+
+			const focusKey = `${currentTab}:${states[currentTab]?.focus ?? -1}:${isEditing(currentTab)}`;
+			const follow = focusKey !== lastFocusKey || followFocus;
+			if (focusKey !== lastFocusKey && focusFrom < 0) bodyScroll = 0;
+			lastFocusKey = focusKey;
+			const windowed = windowBody(lines, {
+				headerEnd,
+				footerStart,
+				maxHeight: Math.max(MODAL_MIN_ROWS, Math.floor(rows * MODAL_MAX_SHARE)),
+				scroll: bodyScroll,
+				focus: follow && focusFrom >= 0 ? [focusFrom, focusTo] : undefined,
+				more: (count, up) => theme.fg("dim", ` ${up ? "↑" : "↓"} ${count} more line${count === 1 ? "" : "s"} • Shift+${up ? "↑" : "↓"}`),
+			});
+			bodyScroll = windowed.scroll;
+			bodyRoom = windowed.room;
+			cachedLines = windowed.lines.map((line) => truncateToWidth(line, renderWidth));
 			cachedWidth = renderWidth;
+			cachedRows = rows;
 			return cachedLines;
 		}
 
@@ -822,6 +1082,52 @@ function getSharedUiLock() {
 	return global[SHARED_UI_LOCK_KEY] as { withLock<T>(fn: () => T | Promise<T>): Promise<T> };
 }
 const sharedUiLock = getSharedUiLock();
+
+async function runBlocking(ctx: ExtensionContext, questions: Question[], signal?: AbortSignal, quiz = false) {
+	if (signal?.aborted) return cancelledResult();
+	let onAbort: () => void;
+	const aborted = new Promise<ReturnType<typeof cancelledResult>>((resolve) => {
+		onAbort = () => resolve(cancelledResult());
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+	const run = sharedUiLock.withLock(async () => {
+		if (signal?.aborted) return cancelledResult();
+		const states = await showQuestions(ctx, questions, signal);
+		if (signal?.aborted || !states) return cancelledResult();
+		const responses = questions.map((question, index) => responseFor(question, states[index]));
+		const choices = responses.filter((response): response is ChoiceResponse => response.kind === "choice");
+		const score = quiz && choices.length ? { correct: choices.filter((response) => response.correct).length, total: choices.length } : undefined;
+		return {
+			content: [{ type: "text" as const, text: resultText(responses, score) }],
+			details: { status: "answered", responses, ...(score ? { score } : {}) } as AskResultDetails,
+		};
+	});
+	try { return await Promise.race([run, aborted]); }
+	finally { signal?.removeEventListener("abort", onAbort!); }
+}
+
+function renderAnswers(details: AskResultDetails, theme: any): Text {
+	const lines: string[] = [];
+	for (const [index, response] of details.responses.entries()) {
+		lines.push(theme.fg("accent", `Q${index + 1}: ${response.question}`));
+		if (response.kind === "prompt") {
+			lines.push(response.answered ? `${theme.fg("success", "✓ ")}${promptAnswerLabels(response)}` : theme.fg("muted", "  (unanswered)"));
+		} else if (response.kind === "recall") {
+			lines.push(theme.fg("text", `  Your answer: ${response.dontKnow ? "I don't know" : response.answer}`));
+			lines.push(theme.fg("muted", `  Committed answer: ${response.correctAnswer}`));
+			lines.push(theme.fg("dim", "  Agent grades this answer next; not counted in score."));
+		} else {
+			const selected = response.dontKnow ? "I don't know" : response.selectedLabels.join(", ");
+			lines.push(`${theme.fg(response.correct ? "success" : "warning", response.correct ? "✓" : "✗")} ${selected}`);
+			lines.push(theme.fg("muted", `  Correct values: ${response.correctValues.join(", ")}`));
+			lines.push(theme.fg("muted", `  ${response.explanation}`));
+			if (response.confidence !== undefined) lines.push(theme.fg("muted", `  Confidence: ${response.confidence}`));
+			if (response.thinking) lines.push(theme.fg("muted", `  Thinking: ${response.thinking}`));
+		}
+	}
+	if (details.score) lines.push(theme.fg("accent", `Score: ${details.score.correct}/${details.score.total}`));
+	return new Text(lines.join("\n"), 0, 0);
+}
 
 type SessionCtx = Pick<ExtensionContext, "sessionManager">;
 
@@ -1008,18 +1314,16 @@ export default function ask(pi: ExtensionAPI) {
 		name: "ask",
 		label: "ask",
 		description:
-			"Ask the user up to 8 independent questions in one tabbed batch. Default is deferred: questions queue for the user, the call returns at once with ids, and answers arrive later as a message. blocking: true pauses until the user answers. Quizzes always block. withdraw: [ids] removes pending questions that became moot.",
+			"Ask the user up to 8 independent questions in one tabbed batch. Default is deferred: questions queue for the user, the call returns at once with ids, and answers arrive later as a message. blocking: true pauses until the user answers. withdraw: [ids] removes pending questions that became moot.",
 		promptSnippet:
-			"Use ask with questions[] for clarifications, preferences, decisions, or quizzes. Deferred by default (non-blocking); blocking: true waits for the answer.",
+			"Use ask with questions[] for clarifications, preferences, or decisions. Deferred by default (non-blocking); blocking: true waits for the answer.",
 		promptGuidelines: [
 			"Gather independent questions you already know you need into one questions[] call; one ask call supports up to 8 questions.",
 			"ask is deferred by default: use it for non-urgent decisions, keep doing other work, and reconcile when answers arrive as a message. Set blocking: true only when the next step depends on the answer and no other useful work remains.",
 			"Never re-ask a pending deferred question. Withdraw ones that became moot with ask({ withdraw: [ids] }).",
 			"Use prompt questions for requirements, preferences, and decisions. Omit options for free text.",
 			'For prompt options, set confidence (integer 0-100) on each option: your confidence it is the best choice. 0 = not recommended, 50 = maybe best, unsure, 100 = certainly best. Score each option independently. Order options by confidence descending unless they have a natural order. Never write "(Recommended)" in labels.',
-			'Use quiz questions only for objective knowledge, with balanced distractors and a required explanation. Never label or describe any quiz option as "Recommended". Quizzes always block.',
-			"Quiz correctAnswer keys are option values, not labels.",
-			'Choice prompts automatically allow "Other"; quizzes instead include an exclusive "I don\'t know" choice.',
+			'ask choice prompts automatically allow "Other".',
 			"Prefer ask over guessing when requirements, preferences, or implementation choices are unclear.",
 		],
 		parameters: AskParams,
@@ -1040,31 +1344,8 @@ export default function ask(pi: ExtensionAPI) {
 			if (!normalized.questions) return unavailableResult(`Invalid ask request: ${normalized.error}`);
 			if (signal?.aborted) return cancelledResult();
 			const questions = normalized.questions;
-			if (raw.blocking !== true && questions.every((question) => question.kind === "prompt")) {
-				return queue(questions as PromptQuestion[], ctx);
-			}
-
-			// Waiting for the shared lock must stay cancellable; the queued fn still runs
-			// later, sees the abort, and releases the lock in order.
-			const aborted = new Promise<ReturnType<typeof cancelledResult>>((resolve) => {
-				signal?.addEventListener("abort", () => resolve(cancelledResult()), { once: true });
-			});
-			const run = sharedUiLock.withLock(async () => {
-				if (signal?.aborted) return cancelledResult();
-				const states = await showQuestions(ctx, questions, signal);
-				if (signal?.aborted || !states) return cancelledResult();
-				const responses = questions.map((question, index) => responseFor(question, states[index]));
-				const quizResponses = responses.filter((response): response is QuizResponse => response.kind === "quiz");
-				const score = {
-					correct: quizResponses.filter((response) => response.correct).length,
-					total: quizResponses.length,
-				};
-				return {
-					content: [{ type: "text" as const, text: resultText(responses, score) }],
-					details: { status: "answered", responses, score } as AskResultDetails,
-				};
-			});
-			return Promise.race([run, aborted]);
+			if (raw.blocking !== true) return queue(questions as PromptQuestion[], ctx);
+			return runBlocking(ctx, questions, signal);
 		},
 
 		renderCall(args, theme) {
@@ -1073,7 +1354,7 @@ export default function ask(pi: ExtensionAPI) {
 				return new Text(title + theme.fg("muted", `withdraw ${args.withdraw.join(", ")}`), 0, 0);
 			}
 			const questions = Array.isArray(args.questions) ? args.questions : [];
-			const blocking = args.blocking === true || questions.some((raw) => (raw as { kind?: unknown } | undefined)?.kind === "quiz");
+			const blocking = args.blocking === true;
 			let text =
 				title +
 				theme.fg("muted", `${questions.length} question${questions.length === 1 ? "" : "s"}`) +
@@ -1081,7 +1362,7 @@ export default function ask(pi: ExtensionAPI) {
 			for (let index = 0; index < questions.length; index++) {
 				const raw = questions[index];
 				const question = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined;
-				const kind = question?.kind === "quiz" ? "quiz" : question?.kind === "prompt" ? "prompt" : "invalid";
+				const kind = question?.kind === "prompt" ? "prompt" : "invalid";
 				const label = typeof question?.question === "string" ? question.question : "(malformed question)";
 				text += `\n${theme.fg("dim", `  Q${index + 1} [${kind}] `)}${theme.fg("muted", label)}`;
 			}
@@ -1106,23 +1387,42 @@ export default function ask(pi: ExtensionAPI) {
 				return new Text(theme.fg("warning", details.message || "ask unavailable"), 0, 0);
 			}
 
-			const lines: string[] = [];
-			details.responses.forEach((response, index) => {
-				lines.push(theme.fg("accent", `Q${index + 1}: ${response.question}`));
-				if (response.kind === "prompt") {
-					if (!response.answered) lines.push(theme.fg("muted", "  (unanswered)"));
-					else lines.push(`${theme.fg("success", "✓ ")}${promptAnswerLabels(response)}`);
-				} else {
-					const selected = response.dontKnow ? "I don't know" : response.selectedLabels.join(", ");
-					lines.push(`${theme.fg(response.correct ? "success" : "warning", response.correct ? "✓" : "✗")} ${selected}`);
-					lines.push(theme.fg("muted", `  Correct values: ${response.correctValues.join(", ")}`));
-					lines.push(theme.fg("muted", `  ${response.explanation}`));
-				}
-			});
-			if (details.score && details.score.total > 0) {
-				lines.push(theme.fg("accent", `Score: ${details.score.correct}/${details.score.total}`));
+			return renderAnswers(details, theme);
+		},
+	});
+
+	pi.registerTool({
+		name: "quiz",
+		label: "quiz",
+		description: "Ask 1–8 choice or recall questions in a blocking tabbed modal. Choice options are shuffled, exact-match graded, then show explanation and score. Recall reveals the committed model answer after submission; the agent grades it next. Both include I don't know.",
+		promptSnippet: "Blocking choice/recall questions with committed answers; choices auto-grade, recall requires agent grading.",
+		promptGuidelines: [
+			"quiz accepts questions[] with kind choice or recall, 1–8 per call; always waits for submission.",
+			"quiz choice needs ≥2 options, correctAnswer by option value(s), and explanation. multiSelect enables exact-set grading. Options shuffle; I don't know is exclusive.",
+			"quiz choice always collects learner confidence at 0/30/50/70/90/100 (default 50) and optional Thinking; I don't know omits confidence.",
+			"quiz recall needs correctAnswer containing the full model answer with reasoning. No options, confidence, or separate thinking; committed answer is revealed after submission, not auto-graded or scored. Grade it in the next message.",
+		],
+		parameters: QuizParams,
+		executionMode: "sequential",
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			if (!ctx.hasUI || ctx.mode !== "tui") return unavailableResult("quiz requires interactive TUI mode");
+			const normalized = normalizeQuestions(params.questions, "quiz");
+			if (!normalized.questions) return unavailableResult(`Invalid quiz request: ${normalized.error}`);
+			return runBlocking(ctx, normalized.questions, signal, true);
+		},
+		renderCall(args, theme) {
+			const questions = Array.isArray(args.questions) ? args.questions : [];
+			const lines = [theme.fg("toolTitle", theme.bold("quiz ")) + theme.fg("muted", `${questions.length} questions · blocking`)];
+			for (const [index, question] of questions.entries()) {
+				lines.push(theme.fg("muted", `  Q${index + 1} [${question.kind}] ${question.question}`));
 			}
 			return new Text(lines.join("\n"), 0, 0);
+		},
+		renderResult(result, _options, theme) {
+			const details = result.details as AskResultDetails | undefined;
+			if (details?.status === "answered") return renderAnswers(details, theme);
+			const first = result.content[0];
+			return new Text(theme.fg("warning", details?.message ?? (first?.type === "text" ? first.text : "quiz unavailable")), 0, 0);
 		},
 	});
 }
