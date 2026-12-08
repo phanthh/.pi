@@ -30,6 +30,7 @@
     "skipPrompt": true
   },
   "hideThinkingBlock": false,
+  "showTimestamps": true,
   "enabledModels": [
     "anthropic/claude-opus-5-5",
     "openai-codex/gpt-6.2-sol",
