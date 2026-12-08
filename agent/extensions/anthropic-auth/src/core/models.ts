@@ -188,6 +188,25 @@ export function isClaudeSonnet5Model(model: unknown) {
   )
 }
 
+export const CLAUDE_HAIKU_5_MODEL_ID = 'claude-haiku-5'
+
+/**
+ * Haiku 5.x (first: 5.5) has the same adaptive-by-default + `display: "omitted"`
+ * contract as Sonnet 5, and rejects manual `budget_tokens` thinking. Own
+ * constant so a future divergence only changes this re-export.
+ */
+export const CLAUDE_HAIKU_5_ADAPTIVE_THINKING =
+  CLAUDE_FABLE_MYTHOS_5_SUMMARIZED_THINKING
+
+export function isClaudeHaiku5Model(model: unknown) {
+  if (typeof model !== 'string') return false
+  const normalized = normalizeAnthropicModelId(model)
+  return (
+    normalized === CLAUDE_HAIKU_5_MODEL_ID ||
+    normalized.startsWith(`${CLAUDE_HAIKU_5_MODEL_ID}-`)
+  )
+}
+
 export const CLAUDE_OPUS_5_MODEL_ID = 'claude-opus-5'
 
 /**

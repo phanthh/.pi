@@ -186,6 +186,25 @@ export default function cortexKitPiAnthropicAuth(pi: ExtensionAPI) {
         contextWindow: 1_000_000,
         maxTokens: 128_000,
       },
+      {
+        id: 'claude-sonnet-5-5',
+        name: 'Claude Sonnet 5.5',
+        reasoning: true,
+        input: textImageInput(),
+        cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+        contextWindow: 1_000_000,
+        maxTokens: 128_000,
+      },
+      {
+        id: 'claude-haiku-5-5',
+        name: 'Claude Haiku 5.5',
+        reasoning: true,
+        input: textImageInput(),
+        // Tiered: these are ≤100k-prompt rates; >100k bills 5x. Pi cost is flat.
+        cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+        contextWindow: 1_000_000,
+        maxTokens: 128_000,
+      },
     ],
     oauth: {
       name: 'Anthropic Claude Pro/Max',
