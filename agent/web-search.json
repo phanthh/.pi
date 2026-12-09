@@ -1,3 +1,5 @@
 {
-  "searxngBaseUrl": "http://localhost:8888"
+  "searxngBaseUrl": "http://localhost:8888",
+  "siteEngines": "yandex,bing",
+  "fallbackEngines": ""
 }

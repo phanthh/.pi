@@ -1,7 +1,7 @@
 ---
 name: delegate
-description: General-purpose helper for focused delegated tasks.
-model: openai-codex/gpt-6.1-sol
+description: General-purpose helper for focused delegated tasks. Requires detailed instructions to work well.
+model: deepseek/deepseek-flash
 fallbackModel: anthropic/claude-opus-5-5
 thinking: high
 deny-tools: ask, goal, quiz
