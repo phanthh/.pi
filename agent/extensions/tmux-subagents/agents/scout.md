@@ -1,7 +1,7 @@
 ---
 name: scout
 description: Fast read-only codebase evidence gathering; may write reports under /tmp; not for analysis or decisions
-model: openai-codex/gpt-6.1-terra
+model: openai-codex/gpt-6.1-luna
 fallbackModel: anthropic/claude-sonnet-5-5
 thinking: high
 tools: read, bash, write, lsp, codemode, room, recall
