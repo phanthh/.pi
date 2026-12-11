@@ -39,12 +39,6 @@
 - Langfuse: Use `langfuse` cli. Run `langfuse api help` to see available commands.
 - Use classfier models (luna) in codemode (`models.classify(luna, {...}`) whenever appropriate (batch decisions/classification tasks).
 
-## Model ML
-
-- Model ML platform MCP: use mml-platform mcp to deploy preview environment (when prompted)
-- Model ML analytics MCP: use mml-analytics mcp to access Mode ML internal analytics (when prompted/necessary)
-- Model ML landlore MCP: use mml-landlore mcp to access Mode ML deployment configurations (when prompted/necessary)
-
 # Async tasks:
 
 - You are always in a tmux session. You own the windows you create there (via `tmux` / `tmux_subagent` tools); `delegate` subagents get their own tmux session.
