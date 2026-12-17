@@ -44,7 +44,7 @@ GitHub and the current default branch:
 3. **Clean up** strictly by recorded handle, never by port, name, or pattern:
    - `tmux` tool `stop` on windows this session started; `tmux_subagent stop`
      on its running children.
-   - `git worktree remove` on worktrees this session created in `/var/tmp`.
+   - `git worktree remove` on worktrees this session created in `~/.pi/tmp/wt/`.
    - Other resources (PIDs after checking the command line, temp DBs/branches)
      by exact handle.
    - Leave shared data, unrecorded items, and the user's dirty files untouched;
