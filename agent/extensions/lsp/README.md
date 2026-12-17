@@ -13,8 +13,8 @@ except for `restart`.
 ```json
 {
   "operation": "diagnostics",
-  "filePath": "/var/tmp/worktree/evals/example.py",
-  "root": "/var/tmp/worktree/backend"
+  "filePath": "/home/me/.pi/tmp/wt/example/evals/example.py",
+  "root": "/home/me/.pi/tmp/wt/example/backend"
 }
 ```
 

@@ -30,7 +30,7 @@ Write the goal, what is done, and what is open to
 ## 2. Set up the continuation
 
 - Default: new branch from the original commits (`git switch -c <new> <orig-head>`),
-  your fixes as separate commits on top. Use a worktree in `/var/tmp` when the
+  your fixes as separate commits on top. Use a worktree in `~/.pi/tmp/wt/` when the
   current tree is dirty or busy.
 - In-place push to the original branch or a stacked continuation (`gh-stack`)
   only when the user asked for it.

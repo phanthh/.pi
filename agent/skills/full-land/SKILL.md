@@ -28,7 +28,7 @@ approval prompts.
 ## Steps
 
 1. **Finish the change** per the `software` skill. On the default branch →
-   create a branch first. Dirty tree with unrelated work → use a worktree in `/var/tmp`.
+   create a branch first. Dirty tree with unrelated work → use a worktree in `~/.pi/tmp/wt/`.
 2. **Prove it.** See "Proof".
 3. **Review loop** with the `reviewer` subagent. See "Review loop".
 4. **File the PR** with `file-pr`. Add one short line on how you proved the

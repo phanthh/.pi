@@ -12,7 +12,7 @@ still belongs in the product.
 
 - Fetch latest origin for the PR branch, the base, and any related branch first.
 - Existing worktree changes are the user's. Dirty or busy worktree → own
-  worktree in `/var/tmp`; remove it when done.
+  worktree in `~/.pi/tmp/wt/`; remove it when done.
 - Modernizing permits rebasing and updating the PR branch. It does not permit
   merging, closing, changing the base, or expanding scope.
 - Never force-push unqualified. Use `--force-with-lease=<branch>:<head sha seen before rebase>`.

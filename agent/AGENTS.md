@@ -51,7 +51,7 @@
 # Write-it-down:
 
 - `/tmp` = public ephemeral read-write scratchpad shared across everyone; files in there survive summary/compaction.
-    - Fallback to `/var/tmp` if runout of RAM space. Remember to clean up afterward.
+    - Fallback to `~/.pi/tmp` for large files (root disk is small). Remember to clean up afterward.
 - Outside of `pwd`: assume read-only, no write. If you need write access outside of `pwd`, ask the user for permission.
 - Want to remember → write it down to `/tmp` (`TODOS.md`, `NOTES.md`). No relying on memory.
 - Automatically clean up notes/temporary files after use to free up space, whenever appropriate
@@ -72,7 +72,7 @@
         - It's on YOU if your subagents fucked something up. So be critical of you subagents.
 - If appropriate, prefer to use git worktrees for isolated tasks:
     - Use alongside subagents whenever appropriate
-    - Always put your worktrees in `/var/tmp`. Never `/tmp`.
+    - Always put your worktrees in `~/.pi/tmp/wt/<name>`. Never `/tmp` or `/var/tmp` (small root disk).
     - Automatically clean up worktrees (via `git worktree remove`) whenever appropriate
     - Don't use worktrees that are not managed/created by you.
 - Shared clones/worktrees (parallel agents share one `.git`):

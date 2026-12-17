@@ -55,7 +55,7 @@ No repo edits before pick.
 
 ## 5. Apply (picked candidate only)
 
-- Dirty tree or parallel work → own worktree in `/var/tmp`.
+- Dirty tree or parallel work → own worktree in `~/.pi/tmp/wt/`.
 - Weak test coverage on touched behavior → add characterization check first (see `software`).
 - Mechanical, repeated edit → script/codemod (`ast-grep`, `sed`), not hand edits.
 - Small steps; targeted checks after each. Break → fix or revert that step; can't prove safe →
