@@ -235,7 +235,7 @@ Bundled behavior that results:
 
 | Agent | Model | lead / interactive | May launch |
 | --- | --- | --- | --- |
-| `delegate` | `claude-sonnet-5-5:high` | yes / yes | anything (`ask`, `goal` denied, inherited) |
+| `delegate` | `claude-sonnet-5-6:high` | yes / yes | anything (`ask`, `goal` denied, inherited) |
 | `reviewer` | `gpt-6.1-sol:high` | no / no | `scout`, `researcher` |
 | `researcher` | `gpt-6.1-terra:high` | no / no | nothing |
 | `scout` | `gpt-6.1-terra:high` | no / no | nothing |
@@ -258,8 +258,8 @@ A second failure is reported normally. Other auth/access errors do not match.
 
 ### Provider refusal fallback
 
-Only `reviewer` and `delegate` define `fallbackModel: anthropic/claude-opus-5-5`.
-`scout` and `researcher` have none. Parent matches **provider error text only**
+Each bundled agent defines a `fallbackModel`: `reviewer` → `anthropic/claude-opus-5-6`,
+`delegate` → `openai-codex/gpt-6.1-terra`, `scout`/`researcher` → `anthropic/claude-sonnet-5-6`. Parent matches **provider error text only**
 against this tight list (`src/refusal.ts`):
 
 - `/flagged for possible cybersecurity risk/i`

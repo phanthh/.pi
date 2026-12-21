@@ -1,7 +1,7 @@
 ---
 name: delegate
 description: General-purpose helper for focused delegated tasks. Requires detailed instructions and supervision/advises to work well.
-model: anthropic/claude-sonnet-5-5
+model: anthropic/claude-sonnet-5-6
 fallbackModel: openai-codex/gpt-6.1-terra
 thinking: high
 deny-tools: ask, goal, quiz
