@@ -229,6 +229,14 @@ function mapStopReason(reason: string | null | undefined): StopReason {
   }
 }
 
+/** The error text of a stop reason that is an error, as in Pi's own Anthropic provider. */
+function stopErrorMessage(reason: string, details: any): string {
+  if (reason === 'refusal')
+    return details?.explanation || 'The model refused to complete the request'
+  if (reason === 'sensitive') return 'Provider stopped with: sensitive'
+  return `Unhandled stop reason: ${reason}`
+}
+
 function createOutput(model: Model<Api>): AssistantMessage {
   return {
     role: 'assistant',
@@ -1398,9 +1406,16 @@ export function streamCortexKitAnthropic(
             })
           }
         } else if (event.type === 'message_delta') {
-          output.stopReason = mapStopReason(
-            String(event.delta?.stop_reason ?? ''),
-          )
+          const reason = event.delta?.stop_reason
+          if (reason) {
+            output.rawStopReason = String(reason)
+            output.stopReason = mapStopReason(output.rawStopReason)
+            if (output.stopReason === 'error')
+              output.errorMessage = stopErrorMessage(
+                output.rawStopReason,
+                event.delta?.stop_details,
+              )
+          }
           updateUsage(model, output, event.usage)
         } else if (event.type === 'error') {
           throw new Error(JSON.stringify(event))
@@ -1408,6 +1423,9 @@ export function streamCortexKitAnthropic(
       }
 
       if (options?.signal?.aborted) throw new Error('Request was aborted')
+      if (!output.rawStopReason)
+        throw new Error('Anthropic stream ended without a stop reason')
+      if (output.stopReason === 'error') throw new Error(output.errorMessage)
       for (const block of output.content as Block[]) delete block.index
       stream.push({
         type: 'done',

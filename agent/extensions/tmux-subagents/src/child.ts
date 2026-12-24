@@ -50,6 +50,8 @@ export function shouldAutoExitOnAgentEnd(
 export interface SubagentErrorInfo {
   errorMessage: string;
   stopReason: "error";
+  /** The provider's own stop reason, e.g. "refusal" from Claude. */
+  rawStopReason?: string;
 }
 
 export function findLatestAssistantError(messages: any[] | undefined): SubagentErrorInfo | null {
@@ -62,6 +64,7 @@ export function findLatestAssistantError(messages: any[] | undefined): SubagentE
     return {
       errorMessage: raw || "Subagent agent loop ended with stopReason=error (no errorMessage field).",
       stopReason: "error",
+      ...(typeof msg.rawStopReason === "string" ? { rawStopReason: msg.rawStopReason } : {}),
     };
   }
   return null;
@@ -205,7 +208,7 @@ export default function (pi: ExtensionAPI) {
       if (sessionFile) {
         try {
           writeFileSync(`${sessionFile}.exit`, JSON.stringify(errorInfo
-            ? { type: "error", errorMessage: errorInfo.errorMessage, stopReason: errorInfo.stopReason }
+            ? { type: "error", ...errorInfo }
             : { type: "done" }));
         } catch {}
       }

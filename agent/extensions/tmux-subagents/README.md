@@ -259,11 +259,12 @@ A second failure is reported normally. Other auth/access errors do not match.
 ### Provider refusal and usage-limit fallback
 
 Each bundled agent defines a `fallbackModel`: `reviewer` → `anthropic/claude-opus-5-6`,
-`delegate` → `openai-codex/gpt-6.1-terra`, `scout`/`researcher` → `anthropic/claude-sonnet-5-6`. Parent matches **provider error text only**
+`delegate` → `openai-codex/gpt-6.1-terra`, `scout`/`researcher` → `anthropic/claude-sonnet-5-6`. Parent matches the provider's
+stop reason (`rawStopReason` `refusal` or `sensitive`, from Claude) or its **error text**, never the child's prose,
 against this tight list (`src/refusal.ts`):
 
 - `/flagged for possible cybersecurity risk/i`
-- `/\bcontent.?filter\b/i`
+- `/\bcontent.?filter(?:ing)?\b/i`
 - `/\bsafety.?(system|policy)\b/i`
 - `/\binvalid_prompt\b/i`
 - `/\busage limit\b/i` (subscription limit reached, e.g. Codex)

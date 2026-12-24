@@ -47,6 +47,7 @@ export interface PollResult {
   reason: "done" | "error" | "closed";
   exitCode: number;
   errorMessage?: string;
+  rawStopReason?: string;
   summary?: string;
   handedOverWindows?: string[];
 }
@@ -58,7 +59,8 @@ export function interpretExitSidecar(data: any): PollResult {
       typeof data.errorMessage === "string" && data.errorMessage.trim() !== ""
         ? data.errorMessage
         : "Subagent exited with stopReason=error (no errorMessage in sidecar).";
-    return { reason: "error", exitCode: Number.isInteger(data.exitCode) ? data.exitCode : 1, errorMessage };
+    return { reason: "error", exitCode: Number.isInteger(data.exitCode) ? data.exitCode : 1, errorMessage,
+      ...(typeof data.rawStopReason === "string" ? { rawStopReason: data.rawStopReason } : {}) };
   }
   return {
     reason: "done", exitCode: 0,

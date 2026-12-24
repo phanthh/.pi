@@ -1,7 +1,7 @@
 /** Provider error text only; never scan the child's prose for refusal triggers. */
 const REFUSAL_PATTERNS = [
   /flagged for possible cybersecurity risk/i,
-  /\bcontent.?filter\b/i,
+  /\bcontent.?filter(?:ing)?\b/i,
   /\bsafety.?(system|policy)\b/i,
   /\binvalid_prompt\b/i,
 ];
@@ -18,6 +18,8 @@ export function isUsageLimit(error: string): boolean {
   return /\busage limit\b/i.test(error);
 }
 
-export function isProviderRefusal(error: string): boolean {
+export function isProviderRefusal(error: string, rawStopReason?: string): boolean {
+  // Claude names a refusal in the stop reason; its text is free and can contain any word.
+  if (rawStopReason === "refusal" || rawStopReason === "sensitive") return true;
   return !NON_REFUSAL.test(error) && REFUSAL_PATTERNS.some((pattern) => pattern.test(error));
 }

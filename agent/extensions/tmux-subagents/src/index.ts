@@ -265,6 +265,7 @@ interface SubagentResult {
   elapsed: number;
   error?: string;
   errorMessage?: string;
+  rawStopReason?: string;
 }
 
 interface RunningSubagent {
@@ -817,6 +818,7 @@ async function watchSubagent(
       exitCode: result.exitCode,
       elapsed,
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+      ...(result.rawStopReason ? { rawStopReason: result.rawStopReason } : {}),
     };
   } catch (err: any) {
     // Aborts come from stop (child already closed) or reload/shutdown (the
@@ -880,7 +882,7 @@ function trackSubagent(pi: ExtensionAPI, running: RunningSubagent) {
       const recoverySessionFile = result.sessionFile ?? running.sessionFile;
       const saved = readLaunchSpec(recoverySessionFile) ?? readLaunchSpec(running.sessionFile);
       const retryAccess = !!result.errorMessage && isRetryableModelAccessError(result.errorMessage) && !saved?.modelAccessRetryUsed;
-      const switchModel = !!result.errorMessage && (isProviderRefusal(result.errorMessage) || isUsageLimit(result.errorMessage)) && !!saved?.fallbackModel && !saved.fallbackUsed;
+      const switchModel = !!result.errorMessage && (isProviderRefusal(result.errorMessage, result.rawStopReason) || isUsageLimit(result.errorMessage)) && !!saved?.fallbackModel && !saved.fallbackUsed;
       if (saved && (retryAccess || switchModel) && latestCtx) {
         // Consume budget durably before any await: reload/manual resume cannot retry twice.
         const attempted = retryAccess ? { ...saved, modelAccessRetryUsed: true }
