@@ -5,7 +5,6 @@ model: openai-codex/gpt-6.1-terra
 fallbackModel: anthropic/claude-sonnet-5-6
 thinking: high
 tools: read, bash, write, lsp, codemode, room, recall
-system-prompt: replace
 spawning: false
 ---
 

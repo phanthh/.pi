@@ -216,7 +216,8 @@ Every task prompt starts with `Current date: YYYY-MM-DD (Weekday)`.
 ## Agent definitions
 
 Only bundled `agents/*.md` are read. Frontmatter is the only policy source;
-code holds no agent names.
+code holds no agent names. The body is always appended to pi's default system
+prompt, so children keep the per-tool `<tools>` and `<rules>` sections.
 
 | Key | Meaning |
 | --- | --- |
@@ -225,7 +226,6 @@ code holds no agent names.
 | `fallbackModel` | optional provider/model for one automatic refusal recovery |
 | `tools` | allowlist (`--tools`) |
 | `deny-tools` | `--exclude-tools` + `PI_DENY_TOOLS` |
-| `system-prompt` | `append` / `replace`: body goes to the system prompt, else into the task |
 | `spawning: false` | deny `tmux_subagent` |
 | `spawns: a, b` | may launch/resume only these (`PI_SUBAGENT_SPAWNS`); omitted = anything |
 | `lead: true` | child gets its own tmux session |

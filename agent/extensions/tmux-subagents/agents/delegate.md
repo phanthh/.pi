@@ -5,7 +5,6 @@ model: anthropic/claude-sonnet-5-6
 fallbackModel: openai-codex/gpt-6.1-terra
 thinking: high
 deny-tools: ask, goal, quiz
-system-prompt: append
 spawning: true
 lead: true
 interactive: true

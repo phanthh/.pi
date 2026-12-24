@@ -140,7 +140,7 @@ export interface AgentDefinition {
   lead: boolean;
   /** No auto-exit after a turn; ends via subagent_done, stop, or the user. */
   interactive: boolean;
-  systemPromptMode?: "append" | "replace";
+  /** Role prompt, appended to the child's system prompt. */
   body?: string;
 }
 
@@ -167,7 +167,6 @@ export function parseAgentDefinition(content: string, fallbackName: string): Age
 
   const fm = match[1];
   const body = content.replace(/^---\n[\s\S]*?\n---\n*/, "").trim();
-  const promptMode = frontmatterValue(fm, "system-prompt");
 
   return {
     name: frontmatterValue(fm, "name") ?? fallbackName,
@@ -181,7 +180,6 @@ export function parseAgentDefinition(content: string, fallbackName: string): Age
     spawns: frontmatterValue(fm, "spawns"),
     lead: parseBool(frontmatterValue(fm, "lead")) === true,
     interactive: parseBool(frontmatterValue(fm, "interactive")) === true,
-    systemPromptMode: promptMode === "replace" ? "replace" : promptMode === "append" ? "append" : undefined,
     body: body || undefined,
   };
 }
@@ -544,11 +542,10 @@ export function buildChildScript(o: {
 
   // Multiline system prompts go through a file; pi reads path arguments.
   if (spec.systemPrompt) {
-    const flag = spec.systemPrompt.mode === "replace" ? "--system-prompt" : "--append-system-prompt";
     const syspromptPath = join(o.artifactDir, "context", `${slug(spec.name)}-sysprompt-${o.id}.md`);
     mkdirSync(dirname(syspromptPath), { recursive: true });
     writeFileSync(syspromptPath, spec.systemPrompt.text, "utf8");
-    parts.push(flag, shellEscape(syspromptPath));
+    parts.push("--append-system-prompt", shellEscape(syspromptPath));
   }
   if (spec.tools) parts.push("--tools", shellEscape(spec.tools));
   if (spec.denyTools.length > 0) parts.push("--exclude-tools", shellEscape(spec.denyTools.join(",")));
@@ -693,11 +690,9 @@ async function launchSubagent(params: LaunchParams, ctx: LaunchContext): Promise
   const summaryInstruction = def.interactive
     ? "Pass your final result to subagent_done as `message`."
     : "Your FINAL assistant message should summarize what you accomplished.";
-  const identityInSystemPrompt = def.systemPromptMode && def.body;
-  const roleBlock = def.body && !identityInSystemPrompt ? `\n\n${def.body}` : "";
   // Models otherwise stamp research/reports with their training-era date.
   const dateLine = `Current date: ${currentDate()}.`;
-  const fullTask = `${roleBlock}\n\n${dateLine}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
+  const fullTask = `${dateLine}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
 
   const spec: LaunchSpec = {
     version: 2,
@@ -705,9 +700,7 @@ async function launchSubagent(params: LaunchParams, ctx: LaunchContext): Promise
     agent: def.name,
     model: effectiveModel && (effectiveThinking ? `${effectiveModel}:${effectiveThinking}` : effectiveModel),
     fallbackModel: def.fallbackModel,
-    systemPrompt: identityInSystemPrompt && def.body
-      ? { mode: def.systemPromptMode === "replace" ? "replace" : "append", text: def.body }
-      : undefined,
+    systemPrompt: def.body ? { text: def.body } : undefined,
     tools: buildChildToolAllowlist(def.tools) ?? undefined,
     denyTools: resolveDenyTools(def),
     spawns: def.spawns !== undefined ? csv(def.spawns) : undefined,

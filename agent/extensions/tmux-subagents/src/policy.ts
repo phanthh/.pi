@@ -48,7 +48,8 @@ export interface LaunchSpec {
   /** Independent one-retry budget for temporary provider model-access verification. */
   modelAccessRetryUsed?: boolean;
   fallbackFrom?: string;
-  systemPrompt?: { mode: "append" | "replace"; text: string };
+  /** Appended to the child's system prompt. */
+  systemPrompt?: { text: string };
   /** Final `--tools` value, control tools included. */
   tools?: string;
   denyTools: string[];

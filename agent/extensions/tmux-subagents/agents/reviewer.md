@@ -5,7 +5,6 @@ model: anthropic/claude-sonnet-5-6
 fallbackModel: anthropic/claude-opus-5-6
 thinking: high
 tools: read, bash, write, lsp, codemode, tmux_subagent, tmux, room, recall
-system-prompt: replace
 spawning: true
 spawns: scout, researcher
 ---
