@@ -121,6 +121,13 @@ Without a method flag the last-used method is reused. If the base branch uses a 
 stack is queued instead and the queue picks the method, ignoring any flag you passed with a
 warning; queued PRs may land in separate groups.
 
+Busy merge queue:
+
+- Merge the stack as a batch train: 2–3 PRs per batch, `gh stack merge <batch-top>`.
+- Stacked entries above the bottom PR may show `UNMERGEABLE` while queued. That is transient, not a
+  conflict.
+- Queued branches are push-protected: dequeue before a force-push.
+
 ## Reading state
 
 `gh stack view --json` writes JSON to **stdout**. Status messages go to **stderr** — do not parse
