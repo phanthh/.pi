@@ -13,6 +13,11 @@ export function isRetryableModelAccessError(error: string): boolean {
   return /unable to verify model access right now\.\s*please retry\.?/i.test(error);
 }
 
+/** Subscription usage limit reached; plain rate limits (429) are transient and do not match. */
+export function isUsageLimit(error: string): boolean {
+  return /\busage limit\b/i.test(error);
+}
+
 export function isProviderRefusal(error: string): boolean {
   return !NON_REFUSAL.test(error) && REFUSAL_PATTERNS.some((pattern) => pattern.test(error));
 }

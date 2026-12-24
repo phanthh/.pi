@@ -47,7 +47,7 @@ import {
 } from "./activity.ts";
 import { findLastAssistantMessage, getNewEntries, resolveSessionFile } from "./session.ts";
 import { preflightAuth } from "./auth.ts";
-import { isProviderRefusal, isRetryableModelAccessError } from "./refusal.ts";
+import { isProviderRefusal, isRetryableModelAccessError, isUsageLimit } from "./refusal.ts";
 import { recordRunUsage } from "./usage.ts";
 import {
   acknowledgePersistedInbox,
@@ -880,7 +880,7 @@ function trackSubagent(pi: ExtensionAPI, running: RunningSubagent) {
       const recoverySessionFile = result.sessionFile ?? running.sessionFile;
       const saved = readLaunchSpec(recoverySessionFile) ?? readLaunchSpec(running.sessionFile);
       const retryAccess = !!result.errorMessage && isRetryableModelAccessError(result.errorMessage) && !saved?.modelAccessRetryUsed;
-      const switchModel = !!result.errorMessage && isProviderRefusal(result.errorMessage) && !!saved?.fallbackModel && !saved.fallbackUsed;
+      const switchModel = !!result.errorMessage && (isProviderRefusal(result.errorMessage) || isUsageLimit(result.errorMessage)) && !!saved?.fallbackModel && !saved.fallbackUsed;
       if (saved && (retryAccess || switchModel) && latestCtx) {
         // Consume budget durably before any await: reload/manual resume cannot retry twice.
         const attempted = retryAccess ? { ...saved, modelAccessRetryUsed: true }
@@ -906,7 +906,7 @@ function trackSubagent(pi: ExtensionAPI, running: RunningSubagent) {
       }
       if (saved?.modelAccessRetryUsed) result.summary += "\n\nTemporary model-access verification retried once in the same session/model.";
       if (saved?.fallbackUsed && saved.fallbackFrom && saved.model !== saved.fallbackFrom) {
-        result.summary += `\n\nModel switch: ${saved.fallbackFrom} → ${saved.model} (provider refusal; automatic fallback used once).`;
+        result.summary += `\n\nModel switch: ${saved.fallbackFrom} → ${saved.model} (provider refusal or usage limit; automatic fallback used once).`;
       }
       runningSubagents.delete(running.id);
       updateWidget();

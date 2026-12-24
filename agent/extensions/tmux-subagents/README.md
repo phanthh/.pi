@@ -223,7 +223,7 @@ prompt, so children keep the per-tool `<tools>` and `<rules>` sections.
 | --- | --- |
 | `name`, `description` | identity |
 | `model`, `thinking` | fixed model for the role |
-| `fallbackModel` | optional provider/model for one automatic refusal recovery |
+| `fallbackModel` | optional provider/model for one automatic refusal or usage-limit recovery |
 | `tools` | allowlist (`--tools`) |
 | `deny-tools` | `--exclude-tools` + `PI_DENY_TOOLS` |
 | `spawning: false` | deny `tmux_subagent` |
@@ -256,7 +256,7 @@ that same session/model once, independently of refusal fallback. The retry budge
 is persisted in the launch spec before retry and survives reload/manual resume.
 A second failure is reported normally. Other auth/access errors do not match.
 
-### Provider refusal fallback
+### Provider refusal and usage-limit fallback
 
 Each bundled agent defines a `fallbackModel`: `reviewer` → `anthropic/claude-opus-5-6`,
 `delegate` → `openai-codex/gpt-6.1-terra`, `scout`/`researcher` → `anthropic/claude-sonnet-5-6`. Parent matches **provider error text only**
@@ -266,14 +266,15 @@ against this tight list (`src/refusal.ts`):
 - `/\bcontent.?filter\b/i`
 - `/\bsafety.?(system|policy)\b/i`
 - `/\binvalid_prompt\b/i`
+- `/\busage limit\b/i` (subscription limit reached, e.g. Codex)
 
-Auth, quota/rate-limit, billing, network, timeout and HTTP 401/403/429/5xx errors
-are excluded. Matching errors resume the **same session**, role and room name
+Other quota/rate-limit errors, auth, billing, network, timeout and HTTP
+401/403/429/5xx errors are excluded. Matching errors resume the **same session**, role and room name
 on the fallback with `continue`, through the manual resume path. The one-switch
 budget is persisted before attempting recovery and survives reload/restart/manual
 resume. Parent waits for the old process to exit before restarting; only the
 final attempt delivers a completion, which records the model switch. A missing
-fallback, failed fallback/preflight, or second refusal reports the provider error
+fallback, failed fallback/preflight, or second matching error reports the provider error
 and last partial assistant text instead of discarding partial work.
 
 ## Env
