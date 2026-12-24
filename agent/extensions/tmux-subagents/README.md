@@ -236,7 +236,7 @@ Bundled behavior that results:
 | Agent | Model | lead / interactive | May launch |
 | --- | --- | --- | --- |
 | `delegate` | `claude-sonnet-5-6:high` | yes / yes | anything (`ask`, `goal` denied, inherited) |
-| `reviewer` | `gpt-6.1-sol:high` | no / no | `scout`, `researcher` |
+| `reviewer` | `claude-sonnet-5-6:high` | no / no | `scout`, `researcher` |
 | `researcher` | `gpt-6.1-terra:high` | no / no | nothing |
 | `scout` | `gpt-6.1-terra:high` | no / no | nothing |
 

@@ -1,7 +1,7 @@
 ---
 name: reviewer
 description: Critical code reviewer; evidence-backed findings, writes only handoff and report documents
-model: openai-codex/gpt-6.1-sol
+model: anthropic/claude-sonnet-5-6
 fallbackModel: anthropic/claude-opus-5-6
 thinking: high
 tools: read, bash, write, lsp, codemode, tmux_subagent, tmux, room, recall
